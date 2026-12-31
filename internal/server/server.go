@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"crypto/subtle"
 	"fmt"
+	"net"
 	"strings"
 	"time"
 
@@ -51,7 +53,37 @@ func NewGeminiWebToAPI(log *zap.Logger, cfg *configs.Config) *fiber.App {
 
 	app.Get("/health", HealthCheck)
 
+	if apiKey := strings.TrimSpace(cfg.Server.APIKey); apiKey != "" {
+		auth := APIKeyAuth(apiKey)
+		app.Use("/claude", auth)
+		app.Use("/v1", auth)
+		app.Use("/openai", auth)
+		app.Use("/gemini", auth)
+	}
+
 	return app
+}
+
+// APIKeyAuth enforces a single bearer token (or x-api-key header) on API routes.
+func APIKeyAuth(apiKey string) fiber.Handler {
+	return func(c fiber.Ctx) error {
+		if utils.BearerTokenMatches(c.Get("Authorization"), apiKey) || apiKeyMatches(c.Get("x-api-key"), apiKey) {
+			return c.Next()
+		}
+		c.Set("WWW-Authenticate", `Bearer realm="gemini-web-to-api"`)
+		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
+			"type": "error",
+			"error": fiber.Map{
+				"type":    "authentication_error",
+				"message": "Invalid or missing API key. Send Authorization: Bearer <key> or x-api-key: <key>.",
+			},
+		})
+	}
+}
+
+func apiKeyMatches(header, apiKey string) bool {
+	header = strings.TrimSpace(header)
+	return header != "" && apiKey != "" && subtle.ConstantTimeCompare([]byte(header), []byte(apiKey)) == 1
 }
 
 func HealthCheck(c fiber.Ctx) error {
@@ -107,7 +139,11 @@ func Register404Handler(app *fiber.App) {
 // RegisterFiberLifecycle registers the Fiber app lifecycle hooks
 func RegisterFiberLifecycle(lc fx.Lifecycle, app *fiber.App, cfg *configs.Config, log *zap.Logger) {
 	port := cfg.Server.Port
-	address := fmt.Sprintf(":%s", port)
+	host := cfg.Server.Host
+	if host == "" {
+		host = "0.0.0.0"
+	}
+	address := net.JoinHostPort(host, port)
 
 	lc.Append(fx.Hook{
 		OnStart: func(ctx context.Context) error {

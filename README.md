@@ -34,6 +34,9 @@
 > [!WARNING]
 > This project is not affiliated with Google. It uses reverse-engineered web cookies and may not comply with [Google's Terms of Service](https://policies.google.com/terms). Use at your own risk — the author assumes no responsibility for any account actions or data loss.
 
+> [!NOTE]
+> **This fork (`zhouchenh/gemini-web-to-api-for-claude-code`)** is configured for **Claude Code**: Anthropic Messages API on `/v1/messages` backed by the OpenAI chat pipeline and Gemini Web's WebChannel (`processSession`) transport, single API-key auth, `0.0.0.0` LAN bind, and `gemini-4-neon` support. See **[docs/claude-code.md](docs/claude-code.md)** for setup, cookie sync, and Claude Code settings JSON (1M context + auto-compact limits).
+
 ---
 
 ## 🎯 Why Gemini Web To API?

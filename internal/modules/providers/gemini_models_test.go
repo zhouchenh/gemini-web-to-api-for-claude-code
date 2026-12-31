@@ -58,6 +58,8 @@ func TestParseGeminiModelsUsesAccountModelIdentity(t *testing.T) {
 		{"Gemini 3.1 Pro", "account-pro-id"},
 		{"gemini-3.1-pro", "account-pro-id"},
 		{"account-pro-id", "account-pro-id"},
+		{"gemini-3.1-pro[1m]", "account-pro-id"},
+		{" GEMINI-PRO [1M] ", "account-pro-id"},
 	} {
 		model, err := resolveGeminiModel(test.request, models)
 		if err != nil || model.ModelID != test.want {
@@ -69,6 +71,20 @@ func TestParseGeminiModelsUsesAccountModelIdentity(t *testing.T) {
 	}
 	if models[1].OwnedBy != "google" || models[1].Provider != "gemini" || models[1].Created == 0 {
 		t.Fatalf("invalid public model metadata: %#v", models[1].ModelInfo)
+	}
+}
+
+func TestResolveGeminiModelNeonAliases(t *testing.T) {
+	neonName, neonAliases := geminiModelNames("797f3d0293f288ad", "Neon", "Deeper analysis")
+	models := []geminiModel{
+		{ModelInfo: ModelInfo{ID: "gemini-flash"}, ModelID: "flash-id"},
+		{ModelInfo: ModelInfo{ID: neonName}, ModelID: "797f3d0293f288ad", Aliases: neonAliases},
+	}
+	for _, req := range []string{"neon", "gemini-neon", "gemini-4-neon", "neon[1m]", "gemini-4-neon[1m]", "Deeper analysis"} {
+		m, err := resolveGeminiModel(req, models)
+		if err != nil || m.ModelID != "797f3d0293f288ad" {
+			t.Fatalf("resolve %q: got %+v err %v, want Neon entry", req, m, err)
+		}
 	}
 }
 

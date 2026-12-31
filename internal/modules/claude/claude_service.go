@@ -3,132 +3,248 @@ package claude
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"gemini-web-to-api/internal/commons/models"
 	common "gemini-web-to-api/internal/commons/utils"
 	"gemini-web-to-api/internal/modules/claude/dto"
+	"gemini-web-to-api/internal/modules/openai"
+	openai_dto "gemini-web-to-api/internal/modules/openai/dto"
 	"gemini-web-to-api/internal/modules/providers"
 
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 )
 
+type openAIService interface {
+	ListModels() []providers.ModelInfo
+	ResolveModel(model string) (providers.ModelInfo, error)
+	ValidateChatCompletion(req openai_dto.ChatCompletionRequest) error
+	CreateChatCompletion(ctx context.Context, req openai_dto.ChatCompletionRequest) (*openai_dto.ChatCompletionResponse, error)
+}
+
 type ClaudeService struct {
-	client *providers.Client
+	openai openAIService
 	log    *zap.Logger
 }
 
-func NewClaudeService(client *providers.Client, log *zap.Logger) *ClaudeService {
+func NewClaudeService(openaiSvc *openai.OpenAIService, log *zap.Logger) *ClaudeService {
 	return &ClaudeService{
-		client: client,
+		openai: openaiSvc,
 		log:    log,
 	}
 }
 
 func (s *ClaudeService) ListModels() []providers.ModelInfo {
-	return s.client.ListModels()
+	return s.openai.ListModels()
 }
 
 func (s *ClaudeService) ResolveModel(model string) (providers.ModelInfo, error) {
-	return s.client.ResolveModel(model)
+	return s.openai.ResolveModel(model)
 }
 
 func (s *ClaudeService) ValidateMessage(req dto.MessageRequest) error {
 	if err := common.ValidateMessages(req.Messages); err != nil {
 		return err
 	}
-	_, err := s.client.ResolveModel(req.Model)
-	return err
+	return s.openai.ValidateChatCompletion(s.toOpenAIRequest(req))
+}
+
+// toOpenAIRequest translates an Anthropic Messages request onto the OpenAI
+// chat completions request handled by OpenAIService.
+func (s *ClaudeService) toOpenAIRequest(req dto.MessageRequest) openai_dto.ChatCompletionRequest {
+	messages := make([]openai_dto.ChatCompletionMessage, 0, len(req.Messages)+1)
+	if system := strings.TrimSpace(req.System.Text); system != "" {
+		messages = append(messages, openai_dto.ChatCompletionMessage{Role: "system", Content: system})
+	}
+	for _, m := range req.Messages {
+		role := m.Role
+		if strings.EqualFold(role, "model") {
+			role = "assistant"
+		}
+		messages = append(messages, openai_dto.ChatCompletionMessage{
+			Role:        role,
+			Content:     m.Content,
+			Attachments: m.Attachments,
+		})
+	}
+
+	out := openai_dto.ChatCompletionRequest{
+		Model:     req.Model,
+		Messages:  messages,
+		Stream:    req.Stream,
+		MaxTokens: max(req.MaxTokens, 0),
+	}
+	if req.Temperature != nil {
+		out.Temperature = *req.Temperature
+	}
+
+	if req.Thinking != nil {
+		switch strings.ToLower(strings.TrimSpace(req.Thinking.Type)) {
+		case "enabled", "adaptive":
+			if req.Thinking.BudgetTokens >= 16000 {
+				out.ReasoningEffort = "high"
+			} else {
+				out.ReasoningEffort = "medium"
+			}
+		case "disabled":
+			out.ReasoningEffort = "low"
+		}
+	}
+
+	for _, t := range req.Tools {
+		out.Tools = append(out.Tools, openai_dto.ToolDefinition{
+			Type: "function",
+			Function: openai_dto.ToolFunctionDefinition{
+				Name:        t.Name,
+				Description: t.Description,
+				Parameters:  t.InputSchema,
+			},
+		})
+	}
+
+	if req.ToolChoice != nil {
+		switch strings.ToLower(strings.TrimSpace(req.ToolChoice.Type)) {
+		case "auto":
+			out.ToolChoiceRaw = json.RawMessage(`"auto"`)
+		case "any", "required":
+			out.ToolChoiceRaw = json.RawMessage(`"required"`)
+		case "none":
+			out.ToolChoiceRaw = json.RawMessage(`"none"`)
+		case "tool", "function":
+			if name := strings.TrimSpace(req.ToolChoice.Name); name != "" {
+				raw, _ := json.Marshal(openai_dto.ToolChoiceObject{
+					Type:     "function",
+					Function: openai_dto.ToolChoiceFunction{Name: name},
+				})
+				out.ToolChoiceRaw = raw
+			}
+		}
+	}
+	return out
 }
 
 func (s *ClaudeService) GenerateMessage(ctx context.Context, req dto.MessageRequest) (*dto.MessageResponse, error) {
-	// Logic: Validate
 	if err := s.ValidateMessage(req); err != nil {
 		return nil, err
 	}
+	return s.generateFromOpenAI(ctx, req)
+}
 
-	// Logic: Build Prompt
-	prompt := s.buildPrompt(req)
-	if prompt == "" {
-		return nil, fmt.Errorf("no valid content in messages")
-	}
-	hasTools := len(req.Tools) > 0
-
-	opts := []providers.GenerateOption{}
-	if req.Model != "" {
-		opts = append(opts, providers.WithModel(req.Model))
-	}
-	inputFiles, err := providers.InputFilesFromAttachments(req.Messages)
+func (s *ClaudeService) generateFromOpenAI(ctx context.Context, req dto.MessageRequest) (*dto.MessageResponse, error) {
+	resp, err := s.openai.CreateChatCompletion(ctx, s.toOpenAIRequest(req))
 	if err != nil {
-		return nil, err
-	}
-	if len(inputFiles) > 0 {
-		opts = append(opts, providers.WithInputFiles(inputFiles))
-	}
-
-	// Logic: Call Provider
-	response, err := s.client.GenerateContent(ctx, prompt, opts...)
-	if err != nil {
-		return nil, err
-	}
-
-	// Logic: Construct Response
-	msgID := fmt.Sprintf("msg_%s", uuid.New().String())
-	resContent := []dto.ConfigContent{}
-	stopReason := "end_turn"
-
-	if response.ReasoningText != "" {
-		resContent = append(resContent, dto.ConfigContent{Type: "thinking", Thinking: response.ReasoningText})
-	}
-
-	if hasTools {
-		toolUses, text := s.parseToolBridgeOutput(req, response.Text)
-		if len(toolUses) > 0 {
-			for _, tu := range toolUses {
-				resContent = append(resContent, tu)
-			}
-			stopReason = "tool_use"
-		} else {
-			resContent = append(resContent, dto.ConfigContent{Type: "text", Text: text})
+		var modelErr *providers.ModelSelectionError
+		if errors.As(err, &modelErr) {
+			return nil, modelErr
 		}
-	} else {
-		resContent = append(resContent, dto.ConfigContent{Type: "text", Text: response.Text})
+		return nil, err
+	}
+	if len(resp.Choices) == 0 {
+		return nil, fmt.Errorf("openai pipeline returned no choices")
 	}
 
-	tokens := response.CountTokens(prompt)
+	choice := resp.Choices[0]
+	content := make([]dto.ConfigContent, 0, len(choice.Message.ToolCalls)+2)
+	if thinking := strings.TrimSpace(choice.Message.ReasoningContent); thinking != "" {
+		content = append(content, dto.ConfigContent{Type: "thinking", Thinking: thinking})
+	}
+	if text := choice.Message.Content; strings.TrimSpace(text) != "" {
+		content = append(content, dto.ConfigContent{Type: "text", Text: text})
+	}
+	for _, tc := range choice.Message.ToolCalls {
+		id := strings.TrimSpace(tc.ID)
+		if id == "" {
+			id = fmt.Sprintf("toolu_%s", uuid.NewString())
+		} else if strings.HasPrefix(id, "call_") {
+			id = "toolu_" + strings.TrimPrefix(id, "call_")
+		}
+		input := map[string]interface{}{}
+		args := strings.TrimSpace(tc.Function.Arguments)
+		if args != "" {
+			if err := json.Unmarshal([]byte(args), &input); err != nil {
+				input = map[string]interface{}{"_raw": args}
+			}
+		}
+		content = append(content, dto.ConfigContent{
+			Type:  "tool_use",
+			ID:    id,
+			Name:  tc.Function.Name,
+			Input: input,
+		})
+	}
+	if len(content) == 0 {
+		content = append(content, dto.ConfigContent{Type: "text", Text: ""})
+	}
 
+	stopReason := "end_turn"
+	switch {
+	case choice.FinishReason == "tool_calls" || hasToolUse(content):
+		stopReason = "tool_use"
+	case choice.FinishReason == "length":
+		stopReason = "max_tokens"
+	case choice.FinishReason == "content_filter":
+		stopReason = "stop_sequence"
+	}
+
+	model := resp.Model
+	if model == "" {
+		model = req.Model
+	}
 	return &dto.MessageResponse{
-		ID:         msgID,
+		ID:         "msg_" + uuid.NewString(),
 		Type:       "message",
 		Role:       "assistant",
-		Model:      response.Model,
-		Content:    resContent,
+		Model:      model,
+		Content:    content,
 		StopReason: stopReason,
-		Usage:      dto.Usage{InputTokens: tokens.PromptTokens, OutputTokens: tokens.CompletionTokens},
-		Canvases:   providers.CanvasFiles(response.Canvases),
+		Usage:      dto.Usage{InputTokens: resp.Usage.PromptTokens, OutputTokens: resp.Usage.CompletionTokens},
 	}, nil
 }
 
-// CountTokens estimates the input tokens of req, counted on the same prompt
-// GenerateMessage sends, so it agrees with the reported usage.input_tokens.
+func hasToolUse(content []dto.ConfigContent) bool {
+	for _, block := range content {
+		if block.Type == "tool_use" {
+			return true
+		}
+	}
+	return false
+}
+
+// CountTokens estimates the input tokens of req, including tool definitions.
 func (s *ClaudeService) CountTokens(req dto.MessageRequest) int {
 	return common.EstimateTokens(s.buildPrompt(req))
 }
 
-// buildPrompt builds the prompt sent to Gemini for req, wrapped in the tool
-// bridge when req has tools. It is empty when the messages have no content.
+// buildPrompt builds the text representation of req used for token estimation.
 func (s *ClaudeService) buildPrompt(req dto.MessageRequest) string {
 	prompt := common.BuildPromptFromMessages(req.Messages, req.System.Text)
 	if prompt != "" && len(req.Tools) > 0 {
-		prompt = s.buildToolBridgePrompt(req, prompt)
+		var b strings.Builder
+		b.WriteString(prompt)
+		b.WriteString("\n\nAvailable tools:\n")
+		for _, t := range req.Tools {
+			b.WriteString("- ")
+			b.WriteString(t.Name)
+			if t.Description != "" {
+				b.WriteString(": ")
+				b.WriteString(t.Description)
+			}
+			if len(t.InputSchema) > 0 {
+				b.WriteString(" schema: ")
+				b.Write(t.InputSchema)
+			}
+			b.WriteString("\n")
+		}
+		return b.String()
 	}
 	return prompt
 }
 
-// GenerateMessageStream handles the logic of transforming a message generation into a stream of Claude events.
+// GenerateMessageStream produces a complete Anthropic message and replays it as
+// Anthropic SSE events in Claude's expected wire format.
 func (s *ClaudeService) GenerateMessageStream(ctx context.Context, req dto.MessageRequest, onEvent func(dto.StreamEvent) bool) error {
 	response, err := s.GenerateMessage(ctx, req)
 	if err != nil {
@@ -139,7 +255,9 @@ func (s *ClaudeService) GenerateMessageStream(ctx context.Context, req dto.Messa
 
 // streamMessage replays a finished message as Claude stream events.
 func (s *ClaudeService) streamMessage(ctx context.Context, response *dto.MessageResponse, onEvent func(dto.StreamEvent) bool) error {
-	// message_start: content is an empty list (not null); the blocks that follow fill it in
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if !onEvent(dto.StreamEvent{
 		Type: "message_start",
 		Message: &dto.MessageResponse{
@@ -156,7 +274,9 @@ func (s *ClaudeService) streamMessage(ctx context.Context, response *dto.Message
 	}
 
 	for i, content := range response.Content {
-		// content_block_start
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		startEv := dto.StreamEvent{
 			Type:         "content_block_start",
 			Index:        i,
@@ -170,9 +290,9 @@ func (s *ClaudeService) streamMessage(ctx context.Context, response *dto.Message
 			return nil
 		}
 
-		if content.Type == "thinking" {
-			chunks := common.SplitResponseIntoChunks(content.Thinking, 30)
-			for _, chunk := range chunks {
+		switch content.Type {
+		case "thinking":
+			for _, chunk := range common.SplitResponseIntoChunks(content.Thinking, 200) {
 				if !onEvent(dto.StreamEvent{
 					Type:  "content_block_delta",
 					Index: i,
@@ -183,13 +303,9 @@ func (s *ClaudeService) streamMessage(ctx context.Context, response *dto.Message
 				}) {
 					return nil
 				}
-				if !common.SleepWithCancel(ctx, 30*time.Millisecond) {
-					return nil
-				}
 			}
-		} else if content.Type == "text" {
-			chunks := common.SplitResponseIntoChunks(content.Text, 30)
-			for _, chunk := range chunks {
+		case "text":
+			for _, chunk := range common.SplitResponseIntoChunks(content.Text, 200) {
 				if !onEvent(dto.StreamEvent{
 					Type:  "content_block_delta",
 					Index: i,
@@ -200,12 +316,8 @@ func (s *ClaudeService) streamMessage(ctx context.Context, response *dto.Message
 				}) {
 					return nil
 				}
-				if !common.SleepWithCancel(ctx, 30*time.Millisecond) {
-					return nil
-				}
 			}
-		} else if content.Type == "tool_use" {
-			// A tool call without arguments has no input map; clients expect an object
+		case "tool_use":
 			input := content.Input
 			if input == nil {
 				input = map[string]interface{}{}
@@ -227,7 +339,6 @@ func (s *ClaudeService) streamMessage(ctx context.Context, response *dto.Message
 			}
 		}
 
-		// content_block_stop
 		if !onEvent(dto.StreamEvent{
 			Type:  "content_block_stop",
 			Index: i,
@@ -236,7 +347,6 @@ func (s *ClaudeService) streamMessage(ctx context.Context, response *dto.Message
 		}
 	}
 
-	// message_delta carries the final usage, as Anthropic streams do.
 	if !onEvent(dto.StreamEvent{
 		Type: "message_delta",
 		DeltaField: &models.Delta{
@@ -247,41 +357,11 @@ func (s *ClaudeService) streamMessage(ctx context.Context, response *dto.Message
 		return nil
 	}
 
-	// message_stop
 	onEvent(dto.StreamEvent{Type: "message_stop"})
 	return nil
 }
 
-func (s *ClaudeService) buildToolBridgePrompt(req dto.MessageRequest, basePrompt string) string {
-	var b strings.Builder
-	b.WriteString("You are a Claude-compatible assistant running behind a bridge that supports tool use.\n")
-	b.WriteString("You MUST respond with JSON only. Do not output markdown code fences.\n")
-	b.WriteString("Output schema:\n")
-	b.WriteString("{\"status\":\"tool_use\",\"tool_calls\":[{\"id\":\"<unique_id>\",\"name\":\"<tool_name>\",\"input\":{}}]} OR {\"status\":\"text\",\"content\":\"<assistant_text>\"}\n")
-	b.WriteString("Rules:\n")
-	b.WriteString("- Use only tool names listed below.\n")
-	b.WriteString("- input must be valid JSON object.\n")
-
-	b.WriteString("Available tools:\n")
-	for _, t := range req.Tools {
-		b.WriteString("- name: ")
-		b.WriteString(t.Name)
-		if t.Description != "" {
-			b.WriteString(" | description: ")
-			b.WriteString(t.Description)
-		}
-		if len(t.InputSchema) > 0 {
-			b.WriteString(" | input_schema: ")
-			b.Write(t.InputSchema)
-		}
-		b.WriteString("\n")
-	}
-
-	b.WriteString("\nConversation:\n")
-	b.WriteString(basePrompt)
-	return b.String()
-}
-
+// parseToolBridgeOutput parses a standalone JSON tool bridge reply.
 func (s *ClaudeService) parseToolBridgeOutput(req dto.MessageRequest, text string) ([]dto.ConfigContent, string) {
 	text = common.StripAutoLinkedURLs(text)
 	cleaned := common.StripCodeFence(text)
@@ -314,7 +394,7 @@ func (s *ClaudeService) parseToolBridgeOutput(req dto.MessageRequest, text strin
 		for _, tc := range payload.ToolCalls {
 			id := tc.ID
 			if id == "" {
-				id = fmt.Sprintf("toolu_%s", uuid.New().String())
+				id = fmt.Sprintf("toolu_%s", uuid.NewString())
 			}
 			uses = append(uses, dto.ConfigContent{
 				Type:  "tool_use",

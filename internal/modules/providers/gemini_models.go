@@ -324,6 +324,9 @@ func geminiModelNames(modelID, category, display string) (string, []string) {
 		add(slug(value))
 		add(prefix(strings.TrimPrefix(slug(value), "gemini-")))
 	}
+	if strings.EqualFold(category, "neon") {
+		add("gemini-4-neon")
+	}
 	if category != "" {
 		if version := geminiVersionPattern.FindStringSubmatch(display); len(version) > 1 {
 			add("gemini-" + version[0] + "-" + slug(category))
@@ -347,11 +350,19 @@ func geminiModelNames(modelID, category, display string) (string, []string) {
 	return name, result
 }
 
+func stripOneMContextSuffix(model string) string {
+	model = strings.TrimSpace(model)
+	if len(model) >= 4 && strings.EqualFold(model[len(model)-4:], "[1m]") {
+		return strings.TrimSpace(model[:len(model)-4])
+	}
+	return model
+}
+
 func resolveGeminiModel(requested string, models []geminiModel) (geminiModel, error) {
 	if len(models) == 0 {
 		return geminiModel{}, &ModelSelectionError{Message: "no Gemini models available; refresh the authenticated session", Unavailable: true}
 	}
-	requested = strings.ToLower(strings.TrimSpace(requested))
+	requested = strings.ToLower(stripOneMContextSuffix(requested))
 	if requested == "" {
 		return models[0], nil
 	}
@@ -381,6 +392,20 @@ func resolveGeminiModel(requested string, models []geminiModel) (geminiModel, er
 	}
 	if len(matches) == 0 {
 		matches = matching(func(name string) bool { return name == lookup })
+	}
+	if len(matches) == 0 && (lookup == "neon" || lookup == "gemini-neon") {
+		matches = matching(func(name string) bool { return strings.Contains(name, "neon") })
+		if len(matches) > 1 {
+			var exact []geminiModel
+			for _, model := range matches {
+				if strings.EqualFold(model.ModelID, "gemini-4-neon") || strings.EqualFold(model.ID, "gemini-4-neon") {
+					exact = append(exact, model)
+				}
+			}
+			if len(exact) == 1 {
+				matches = exact
+			}
+		}
 	}
 	if len(matches) == 1 {
 		return matches[0], nil

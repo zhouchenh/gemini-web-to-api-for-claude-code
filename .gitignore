@@ -54,7 +54,15 @@ examples/__pycache__/
 # air hot reload
 tmp/
 
+# local runtime files
+.chrome-profile/
+bin/
+configs/claude-code.local.json
+claude-code.settings.json
+
 # generated example outputs
 examples/generated_video*.mp4
 examples/generated_canvas_*
 examples/generated_music_*
+logs/
+claude-code.lan.settings.json

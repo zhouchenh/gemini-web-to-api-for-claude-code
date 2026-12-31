@@ -3,10 +3,12 @@ package claude
 import (
 	"bufio"
 	"context"
+	"errors"
 	"time"
 
 	common "gemini-web-to-api/internal/commons/utils"
 	"gemini-web-to-api/internal/modules/claude/dto"
+	"gemini-web-to-api/internal/modules/providers"
 	"gemini-web-to-api/internal/server"
 
 	"github.com/gofiber/fiber/v3"
@@ -135,13 +137,24 @@ func (h *ClaudeController) HandleMessages(c fiber.Ctx) error {
 		return nil
 	}
 
-	// Non-streaming mode
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	// Non-streaming mode; cancel upstream work if the client disconnects.
+	ctx, cancel := context.WithTimeout(c.Context(), 5*time.Minute)
 	defer cancel()
 
 	response, err := h.service.GenerateMessage(ctx, req)
 	if err != nil {
 		h.log.Error("GenerateMessage failed", zap.Error(err), zap.String("model", req.Model))
+		var modelErr *providers.ModelSelectionError
+		if errors.As(err, &modelErr) {
+			status := fiber.StatusBadRequest
+			if modelErr.Unavailable {
+				status = fiber.StatusServiceUnavailable
+			}
+			return c.Status(status).JSON(fiber.Map{
+				"type":  "error",
+				"error": fiber.Map{"type": "invalid_request_error", "message": modelErr.Error()},
+			})
+		}
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
 			"type":  "error",
 			"error": fiber.Map{"type": "api_error", "message": err.Error()},

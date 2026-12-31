@@ -41,9 +41,9 @@ type Client struct {
 	buildLabel             string
 	sessionID              string
 	language               string
-	accountID              string // short SHA-256 hex of stable Google account ID (Gaia ID or email)
-	accountEmail           string // best-effort account email from WIZ_global_data; never logged
-	generationID           string // client session UUID used in model-selection headers
+	accountID              string       // short SHA-256 hex of stable Google account ID (Gaia ID or email)
+	accountEmail           string       // best-effort account email from WIZ_global_data; never logged
+	generationID           string       // client session UUID used in model-selection headers
 	mu                     sync.RWMutex // protects session fields and cachedModels
 	healthy                bool
 	log                    *zap.Logger
@@ -54,6 +54,7 @@ type Client struct {
 	maxRetries       int
 	cachedModels     []geminiModel
 	defaultTemporary bool
+	useWebChannel    bool
 
 	// firstResponseTimeout and streamIdleTimeout bound a StreamGenerate read;
 	// zero disables them. errorReplies are canned failure answers to retry.
@@ -170,6 +171,7 @@ func newClient(cfg *configs.Config, log *zap.Logger, validate func(ctx context.C
 		maxRetries:             cfg.Gemini.MaxRetries,
 		log:                    log,
 		defaultTemporary:       cfg.Gemini.Temporary,
+		useWebChannel:          cfg.Gemini.WebChannel,
 		firstResponseTimeout:   time.Duration(cfg.Gemini.FirstResponseTimeoutSeconds) * time.Second,
 		streamIdleTimeout:      time.Duration(cfg.Gemini.StreamIdleTimeoutSeconds) * time.Second,
 		errorReplies:           append(append([]string(nil), defaultErrorReplies...), cfg.Gemini.ErrorReplies...),
@@ -619,7 +621,7 @@ func (c *Client) GenerateContent(ctx context.Context, prompt string, options ...
 // ResolveModel validates a requested public model name and returns the
 // canonical model metadata currently advertised by Gemini Web.
 func (c *Client) ResolveModel(requested string) (ModelInfo, error) {
-	base, canvas := splitCanvasModel(requested)
+	base, canvas := splitCanvasModel(stripOneMContextSuffix(requested))
 	base, music := splitMusicModel(base)
 	c.mu.RLock()
 	model, err := resolveGeminiModel(base, c.cachedModels)
@@ -652,6 +654,7 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 	if err != nil {
 		return nil, err
 	}
+	config.Model = stripOneMContextSuffix(config.Model)
 	if model, canvas := splitCanvasModel(config.Model); canvas {
 		config.Model = model
 		config.Canvas = true
@@ -755,6 +758,7 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 		maxAttempts = 1
 	}
 
+	useWC := c.useWebChannel && config.Video == nil && config.Music == nil && !config.Canvas
 	// Use a plain http.Client to avoid cookie accumulation issues with the req library
 	plainClient := &http.Client{Timeout: 5 * time.Minute}
 
@@ -764,119 +768,133 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if attempt > 1 {
 			backoff := time.Duration(1<<uint(attempt-2)) * time.Second
-			c.log.Warn("Retrying GenerateContent",
-				zap.Int("attempt", attempt),
-				zap.Int("max_attempts", maxAttempts),
-				zap.Duration("backoff", backoff),
-				zap.Error(lastErr),
-			)
+			c.log.Warn("Retrying GenerateContent", zap.Int("attempt", attempt), zap.Int("max_attempts", maxAttempts), zap.Duration("backoff", backoff), zap.Error(lastErr))
 			select {
 			case <-time.After(backoff):
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
 		}
-
 		formBody, generateURL, modelHeaders, err := buildAttempt()
 		if err != nil {
 			return nil, err
 		}
-
+		var respBody string
 		httpStart := time.Now()
-
-		httpReq, err := http.NewRequestWithContext(ctx, "POST", generateURL, strings.NewReader(formBody))
-		if err != nil {
-			lastErr = fmt.Errorf("failed to build generate request: %w", err)
-			continue
-		}
-		httpReq.Header.Set("Content-Type", "application/x-www-form-urlencoded;charset=utf-8")
-		httpReq.Header.Set("Origin", "https://gemini.google.com")
-		httpReq.Header.Set("Referer", "https://gemini.google.com/")
-		httpReq.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-		httpReq.Header.Set("X-Same-Domain", "1")
-		for name, value := range modelHeaders {
-			httpReq.Header.Set(name, value)
-		}
-		if cookieHdr != "" {
-			httpReq.Header.Set("Cookie", cookieHdr)
-		}
-
-		httpResp, err := plainClient.Do(httpReq)
-		httpDuration := time.Since(httpStart)
-		if err != nil {
-			c.log.Warn("Generate request failed, will retry",
-				zap.Error(err),
-				zap.Duration("http_duration", httpDuration),
-				zap.Int("attempt", attempt),
-			)
-			lastErr = err
-			continue
-		}
-		if httpResp.StatusCode != http.StatusOK {
-			bodySnippet, _ := io.ReadAll(io.LimitReader(httpResp.Body, 512))
-			_ = httpResp.Body.Close()
-			lastErr = fmt.Errorf("generate failed with status: %d", httpResp.StatusCode)
-			c.log.Warn("Generate returned non-200",
-				zap.Int("status", httpResp.StatusCode),
-				zap.String("body_snippet", string(bodySnippet)),
-				zap.Int("attempt", attempt),
-			)
-			if httpResp.StatusCode >= 500 {
+		if useWC {
+			wcInner := ensureInner99(buildGenerateInner(prompt, uploadedFiles, selectedModel.ModelNumber, language, strings.ToUpper(uuid.NewString()), c.defaultTemporary))
+			wcInner[80] = thinkingLevel
+			if metadata != nil {
+				wcInner[2] = metadata
+			}
+			applyWebChannelTextSlots(wcInner, selectedModel, thinkingLevel)
+			var lineLogger func(string)
+			if os.Getenv("GEMINI_DEBUG_STREAM") == "1" {
+				lineLogger = func(line string) {
+					s := line
+					if len(s) > 800 {
+						s = s[:400] + " ... " + s[len(s)-400:]
+					}
+					c.log.Info("Gemini WebChannel line", zap.String("data", s))
+				}
+			}
+			status, body, setCookies, wcErr := doWebChannelRequest(ctx, webChannelGenerateRequest{
+				Inner:    wcInner,
+				Prompt:   prompt,
+				HexID:    selectedModel.ModelID,
+				Mode:     selectedModel.ModelNumber,
+				Think:    thinkingLevel,
+				Cookie:   cookieHdr,
+				SAPISID:  sapISIDFromCookie(cookieHdr),
+				AuthUser: session.authUser,
+				Language: language,
+				OnLine:   lineLogger,
+			})
+			if wcErr != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				lastErr = wcErr
+				c.log.Warn("WebChannel request failed, retrying", zap.Error(wcErr), zap.Int("attempt", attempt), zap.Duration("http_duration", time.Since(httpStart)))
 				continue
 			}
-			return nil, lastErr
-		}
-		// Keep the cookies Google refreshes on every answer, as a browser does.
-		c.adoptResponseCookies(cookieHdr, httpResp.Cookies())
-
-		// Video and music jobs may stay silent for minutes; keep them unbounded.
-		firstResponseTimeout, streamIdleTimeout := c.firstResponseTimeout, c.streamIdleTimeout
-		if config.Video != nil || config.Music != nil {
-			firstResponseTimeout, streamIdleTimeout = 0, 0
-		}
-		respBytes, err := readGenerateStream(ctx, httpResp.Body, firstResponseTimeout, streamIdleTimeout, c.streamDebugLogger())
-		if err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return nil, ctxErr
+			c.adoptResponseCookies(cookieHdr, setCookies)
+			if status != http.StatusOK {
+				lastErr = fmt.Errorf("processSession failed with status %d: %s", status, wcTruncate(string(body), 200))
+				c.log.Warn("WebChannel returned non-200", zap.Int("status", status), zap.Int("attempt", attempt), zap.String("snippet", wcTruncate(string(body), 200)))
+				if status >= 500 {
+					continue
+				}
+				return nil, lastErr
 			}
-			lastErr = annotateAttachmentError(err, len(uploadedFiles))
-			c.log.Warn("Gemini stream failed, retrying like Redo",
-				zap.Error(err),
-				zap.Int("attempt", attempt),
-				zap.Duration("elapsed", time.Since(httpStart)),
-			)
-			continue
+			respBody = string(body)
+		} else {
+			httpReq, err := http.NewRequestWithContext(ctx, "POST", generateURL, strings.NewReader(formBody))
+			if err != nil {
+				lastErr = fmt.Errorf("failed to build generate request: %w", err)
+				continue
+			}
+			httpReq.Header.Set("Content-Type", "application/x-www-form-urlencoded;charset=utf-8")
+			httpReq.Header.Set("Origin", "https://gemini.google.com")
+			httpReq.Header.Set("Referer", "https://gemini.google.com/")
+			httpReq.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+			httpReq.Header.Set("X-Same-Domain", "1")
+			for name, value := range modelHeaders {
+				httpReq.Header.Set(name, value)
+			}
+			if cookieHdr != "" {
+				httpReq.Header.Set("Cookie", cookieHdr)
+			}
+			httpResp, err := plainClient.Do(httpReq)
+			if err != nil {
+				c.log.Warn("Generate request failed, will retry", zap.Error(err), zap.Duration("http_duration", time.Since(httpStart)), zap.Int("attempt", attempt))
+				lastErr = err
+				continue
+			}
+			if httpResp.StatusCode != http.StatusOK {
+				bodySnippet, _ := io.ReadAll(io.LimitReader(httpResp.Body, 512))
+				_ = httpResp.Body.Close()
+				lastErr = fmt.Errorf("generate failed with status: %d", httpResp.StatusCode)
+				c.log.Warn("Generate returned non-200", zap.Int("status", httpResp.StatusCode), zap.String("body_snippet", string(bodySnippet)), zap.Int("attempt", attempt))
+				if httpResp.StatusCode >= 500 {
+					continue
+				}
+				return nil, lastErr
+			}
+			c.adoptResponseCookies(cookieHdr, httpResp.Cookies())
+			firstResponseTimeout, streamIdleTimeout := c.firstResponseTimeout, c.streamIdleTimeout
+			if config.Video != nil || config.Music != nil {
+				firstResponseTimeout, streamIdleTimeout = 0, 0
+			}
+			respBytes, err := readGenerateStream(ctx, httpResp.Body, firstResponseTimeout, streamIdleTimeout, c.streamDebugLogger())
+			if err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return nil, ctxErr
+				}
+				lastErr = annotateAttachmentError(err, len(uploadedFiles))
+				c.log.Warn("Gemini stream failed, retrying like Redo", zap.Error(err), zap.Int("attempt", attempt), zap.Duration("elapsed", time.Since(httpStart)))
+				continue
+			}
+			respBody = string(respBytes)
 		}
-		respBody := string(respBytes)
-
+		httpDuration := time.Since(httpStart)
 		parseStart := time.Now()
 		result, parseErr := c.parseResponse(respBody)
 		parseDuration := time.Since(parseStart)
-
 		if parseErr != nil {
 			parseErr = annotateAttachmentError(parseErr, len(uploadedFiles))
 			lastErr = parseErr
 			var rejected *RequestRejectedError
 			if errors.As(parseErr, &rejected) && !rejected.Retryable() {
-				c.log.Warn("Gemini rejected the request; not retrying",
-					zap.Int("status", rejected.Code),
-					zap.Int("attempt", attempt),
-					zap.Int("prompt_chars", len(prompt)),
-				)
+				c.log.Warn("Gemini rejected the request; not retrying", zap.Int("status", rejected.Code), zap.Int("attempt", attempt), zap.Int("prompt_chars", len(prompt)))
 				return nil, parseErr
 			}
-			c.log.Warn("Failed to parse response, will retry",
-				zap.Error(parseErr),
-				zap.Int("attempt", attempt),
-			)
+			c.log.Warn("Failed to parse response, will retry", zap.Error(parseErr), zap.Int("attempt", attempt))
 			continue
 		}
 		if isErrorReply(result.Text, c.errorReplies) {
 			lastErr = fmt.Errorf("%w: %q", errGeminiErrorReply, strings.TrimSpace(result.Text))
-			c.log.Warn("Gemini returned a canned error reply, retrying like Redo",
-				zap.String("reply", strings.TrimSpace(result.Text)),
-				zap.Int("attempt", attempt),
-			)
+			c.log.Warn("Gemini returned a canned error reply, retrying like Redo", zap.String("reply", strings.TrimSpace(result.Text)), zap.Int("attempt", attempt))
 			continue
 		}
 		result.session = session
@@ -886,29 +904,16 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 		if result.RequestedModel == "" {
 			result.RequestedModel = selectedModel.ID
 		}
-		// Gemini may silently serve a lower-tier model when the selected model's
-		// web quota is exhausted. A single known model ID in the protocol body is
-		// routing evidence; never label that response as the requested model.
-		if actual, ok := c.responseModel(respBody); ok && actual.ModelID != selectedModel.ModelID {
-			result.Model = actual.ID
-			result.ModelID = actual.ModelID
-			c.log.Warn("Gemini served a different model",
-				zap.String("requested_model", selectedModel.ID),
-				zap.String("actual_model", actual.ID),
-			)
-		}
 		if config.Canvas {
 			result.Model += CanvasModelSuffix
 			result.RequestedModel += CanvasModelSuffix
 		}
-		c.log.Debug("GenerateContent timing",
-			zap.Duration("gemini_server_rtt", httpDuration),
-			zap.Duration("parse_duration", parseDuration),
-			zap.Duration("total_duration", time.Since(totalStart)),
-			zap.Int("attempt", attempt),
-			zap.Int("response_bytes", len(respBody)),
-		)
-
+		if actual, ok := c.responseModel(respBody); ok && actual.ModelID != selectedModel.ModelID {
+			result.Model = actual.ID
+			result.ModelID = actual.ModelID
+			c.log.Warn("Gemini served a different model", zap.String("requested_model", selectedModel.ID), zap.String("actual_model", actual.ID))
+		}
+		c.log.Debug("GenerateContent timing", zap.Duration("gemini_server_rtt", httpDuration), zap.Duration("parse_duration", parseDuration), zap.Duration("total_duration", time.Since(totalStart)), zap.Int("attempt", attempt), zap.Int("response_bytes", len(respBody)))
 		if attempt > 1 {
 			c.log.Info("GenerateContent succeeded after retry", zap.Int("attempt", attempt))
 		}
@@ -917,27 +922,14 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 				if !result.Images[i].Generated {
 					continue
 				}
-				// Preferred path: signed download chain with domain-scoped cookies;
-				// falls back to the legacy direct-URL download.
-				encoded, downloadErr := c.downloadGeneratedImageFullSize(ctx, result.Images[i], cookieHdr, session.authUser)
-				if downloadErr != nil {
-					c.log.Warn("Full-size generated image download failed, falling back to direct URL", zap.Error(downloadErr))
-					encoded, downloadErr = c.downloadGeneratedImage(ctx, result.Images[i].URL, cookieHdr)
+				if encoded, downloadErr := c.downloadGeneratedImageFullSize(ctx, result.Images[i], cookieHdr, session.authUser); downloadErr == nil {
+					result.Images[i].B64JSON = encoded
 				}
-				if downloadErr != nil {
-					c.log.Warn("Failed to download generated image", zap.Error(downloadErr))
-					continue
-				}
-				result.Images[i].B64JSON = encoded
 			}
 		}
 		return result, nil
 	}
-
-	c.log.Error("GenerateContent failed after all attempts",
-		zap.Int("attempts", maxAttempts),
-		zap.Error(lastErr),
-	)
+	c.log.Error("GenerateContent failed after all attempts", zap.Int("attempts", maxAttempts), zap.Error(lastErr))
 	return nil, fmt.Errorf("after %d attempts: %w", maxAttempts, lastErr)
 }
 
@@ -1301,11 +1293,29 @@ func (c *Client) ListModels() []ModelInfo {
 		return []ModelInfo{}
 	}
 
-	models := make([]ModelInfo, 0, len(c.cachedModels))
+	models := make([]ModelInfo, 0, len(c.cachedModels)+1)
 	for _, model := range c.cachedModels {
 		models = append(models, model.ModelInfo)
+		if hasAlias(model.Aliases, "gemini-4-neon") {
+			models = append(models, ModelInfo{
+				ID:          "gemini-4-neon",
+				DisplayName: "Gemini 4 Neon",
+				Created:     model.Created,
+				OwnedBy:     model.OwnedBy,
+				Provider:    model.Provider,
+			})
+		}
 	}
 	return models
+}
+
+func hasAlias(aliases []string, wanted string) bool {
+	for _, a := range aliases {
+		if strings.EqualFold(a, wanted) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Client) ListModelsIDs() []string {

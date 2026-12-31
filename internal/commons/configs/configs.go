@@ -58,6 +58,9 @@ type GeminiConfig struct {
 	// not. 0 disables the gap.
 	MinGapMs int
 	MaxGapMs int
+	// WebChannel enables the processSession transport for chat generation
+	// (Gemini 4 models stall on legacy StreamGenerate). Default true.
+	WebChannel bool
 }
 
 type ClaudeConfig struct {
@@ -73,7 +76,9 @@ type OpenAIConfig struct {
 }
 
 type ServerConfig struct {
-	Port string
+	Port   string
+	Host   string
+	APIKey string
 }
 
 const (
@@ -110,6 +115,8 @@ func New() (*Config, error) {
 
 	// Server
 	cfg.Server.Port = getEnv("PORT", defaultServerPort)
+	cfg.Server.Host = getEnv("HOST", "0.0.0.0")
+	cfg.Server.APIKey = strings.TrimSpace(os.Getenv("API_KEY"))
 
 	// General
 	cfg.LogLevel = getEnv("LOG_LEVEL", defaultLogLevel)
@@ -139,6 +146,7 @@ func New() (*Config, error) {
 	}
 	cfg.Gemini.MaxRetries = getEnvInt("GEMINI_MAX_RETRIES", defaultGeminiMaxRetries)
 	cfg.Gemini.Temporary = getEnvBool("GEMINI_TEMPORARY", false)
+	cfg.Gemini.WebChannel = getEnvBool("GEMINI_WEBCHANNEL", true)
 	// Unset or invalid values use the defaults; 0 or a negative value disables.
 	cfg.Gemini.FirstResponseTimeoutSeconds = max(getEnvInt("GEMINI_FIRST_RESPONSE_TIMEOUT_SECONDS", defaultGeminiFirstResponseTimeoutSeconds), 0)
 	cfg.Gemini.StreamIdleTimeoutSeconds = max(getEnvInt("GEMINI_STREAM_IDLE_TIMEOUT_SECONDS", defaultGeminiStreamIdleTimeoutSeconds), 0)
