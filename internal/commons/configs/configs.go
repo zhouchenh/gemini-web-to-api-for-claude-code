@@ -61,6 +61,9 @@ type GeminiConfig struct {
 	// WebChannel enables the processSession transport for chat generation
 	// (Gemini 4 models stall on legacy StreamGenerate). Default true.
 	WebChannel bool
+	// AutoRouteSimple routes lightweight tool-free turns from Neon to the fast
+	// Helium model. Default false.
+	AutoRouteSimple bool
 }
 
 type ClaudeConfig struct {
@@ -147,6 +150,7 @@ func New() (*Config, error) {
 	cfg.Gemini.MaxRetries = getEnvInt("GEMINI_MAX_RETRIES", defaultGeminiMaxRetries)
 	cfg.Gemini.Temporary = getEnvBool("GEMINI_TEMPORARY", false)
 	cfg.Gemini.WebChannel = getEnvBool("GEMINI_WEBCHANNEL", true)
+	cfg.Gemini.AutoRouteSimple = getEnvBool("GEMINI_AUTO_ROUTE_SIMPLE", false)
 	// Unset or invalid values use the defaults; 0 or a negative value disables.
 	cfg.Gemini.FirstResponseTimeoutSeconds = max(getEnvInt("GEMINI_FIRST_RESPONSE_TIMEOUT_SECONDS", defaultGeminiFirstResponseTimeoutSeconds), 0)
 	cfg.Gemini.StreamIdleTimeoutSeconds = max(getEnvInt("GEMINI_STREAM_IDLE_TIMEOUT_SECONDS", defaultGeminiStreamIdleTimeoutSeconds), 0)

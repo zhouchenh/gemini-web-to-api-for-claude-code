@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"context"
 	"encoding/base64"
 	"strings"
 	"testing"
@@ -53,5 +54,40 @@ func TestApplyWebChannelTextSlotsForNeon(t *testing.T) {
 	applyWebChannelTextSlots(inner, geminiModel{ModelNumber: 3, Capacity: 4}, 1)
 	if inner[49] != 40 {
 		t.Fatalf("Neon mode 3 requires inner[49]=40, got %v", inner[49])
+	}
+}
+
+func TestStatus7MapsToForbiddenAndSessionRecoveryReusesFreshHeader(t *testing.T) {
+	e := &wcStatusError{Code: 7, Msg: "The caller does not have permission"}
+	if e.httpStatus() != 403 {
+		t.Fatalf("status 7 httpStatus = %d, want 403", e.httpStatus())
+	}
+
+	ctx := context.Background()
+	c := &Client{
+		cookieHeader:     "__Secure-1PSID=p1; __Secure-1PSIDTS=stale; SAPISID=s1",
+		cookies:          &CookieStore{},
+		sessionValidator: func(context.Context, string) error { return nil },
+	}
+	c.refreshSessionTokenFn = func(context.Context) error {
+		c.mu.Lock()
+		c.cookieHeader = "__Secure-1PSID=p1; __Secure-1PSIDTS=fresh; SAPISID=s1; NID=n1"
+		c.mu.Unlock()
+		return nil
+	}
+
+	fresh, err := c.recoverWebChannelSession(ctx, c.cookieHeader)
+	if err != nil || !strings.Contains(fresh, "__Secure-1PSIDTS=fresh") {
+		t.Fatalf("recoverWebChannelSession failed: hdr=%q err=%v", fresh, err)
+	}
+	// Second concurrent caller with the old failed header reuses the refreshed one
+	// without invoking refreshSessionTokenFn again.
+	c.refreshSessionTokenFn = func(context.Context) error {
+		t.Fatal("unexpected second refresh for same failed header")
+		return nil
+	}
+	again, err := c.recoverWebChannelSession(ctx, "__Secure-1PSID=p1; __Secure-1PSIDTS=stale; SAPISID=s1")
+	if err != nil || again != fresh {
+		t.Fatalf("expected cached fresh header reuse, got %q err=%v", again, err)
 	}
 }

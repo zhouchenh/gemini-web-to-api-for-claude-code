@@ -765,6 +765,7 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 	totalStart := time.Now()
 
 	var lastErr error
+	wcPermissionRecovered := false
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if attempt > 1 {
 			backoff := time.Duration(1<<uint(attempt-2)) * time.Second
@@ -789,9 +790,12 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 			}
 			applyWebChannelTextSlots(wcInner, selectedModel, thinkingLevel)
 			applyConversationContinuation(wcInner, config.Continuation, config.TurnIndex)
-			var lineLogger func(string)
-			if os.Getenv("GEMINI_DEBUG_STREAM") == "1" {
-				lineLogger = func(line string) {
+			debugStream := os.Getenv("GEMINI_DEBUG_STREAM") == "1"
+			lineCB := func(line string) {
+				if config.OnLine != nil {
+					config.OnLine(line)
+				}
+				if debugStream {
 					s := line
 					if len(s) > 800 {
 						s = s[:400] + " ... " + s[len(s)-400:]
@@ -799,18 +803,29 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 					c.log.Info("Gemini WebChannel line", zap.String("data", s))
 				}
 			}
-			status, body, setCookies, wcErr := doWebChannelRequest(ctx, webChannelGenerateRequest{
-				Inner:    wcInner,
-				Prompt:   prompt,
-				HexID:    selectedModel.ModelID,
-				Mode:     selectedModel.ModelNumber,
-				Think:    thinkingLevel,
-				Cookie:   cookieHdr,
-				SAPISID:  sapISIDFromCookie(cookieHdr),
-				AuthUser: session.authUser,
-				Language: language,
-				OnLine:   lineLogger,
-			})
+			if config.OnLine == nil && !debugStream {
+				lineCB = nil
+			}
+			callWC := func(hdr string) (int, []byte, error) {
+				status, body, setCookies, wcErr := doWebChannelRequest(ctx, webChannelGenerateRequest{
+					Inner:    wcInner,
+					Prompt:   prompt,
+					HexID:    selectedModel.ModelID,
+					Mode:     selectedModel.ModelNumber,
+					Think:    thinkingLevel,
+					Cookie:   hdr,
+					SAPISID:  sapISIDFromCookie(hdr),
+					AuthUser: session.authUser,
+					Language: language,
+					OnLine:   lineCB,
+				})
+				if len(setCookies) > 0 {
+					c.adoptResponseCookies(hdr, setCookies)
+				}
+				return status, body, wcErr
+			}
+
+			status, body, wcErr := callWC(cookieHdr)
 			if wcErr != nil {
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
@@ -819,10 +834,30 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 				c.log.Warn("WebChannel request failed, retrying", zap.Error(wcErr), zap.Int("attempt", attempt), zap.Duration("http_duration", time.Since(httpStart)))
 				continue
 			}
-			c.adoptResponseCookies(cookieHdr, setCookies)
+			if (status == http.StatusForbidden || status == http.StatusUnauthorized) && !wcPermissionRecovered {
+				wcPermissionRecovered = true
+				freshHdr, recErr := c.recoverWebChannelSession(ctx, cookieHdr)
+				if recErr == nil && freshHdr != "" {
+					c.log.Warn("Recovered session cookies after processSession permission error; retrying once", zap.Int("old_status", status))
+					cookieHdr = freshHdr
+					status, body, wcErr = callWC(cookieHdr)
+					if wcErr != nil {
+						if ctx.Err() != nil {
+							return nil, ctx.Err()
+						}
+						lastErr = wcErr
+						continue
+					}
+				} else if recErr != nil {
+					c.log.Warn("Cookie refresh after processSession permission error failed", zap.Error(recErr))
+				}
+			}
 			if status != http.StatusOK {
 				lastErr = fmt.Errorf("processSession failed with status %d: %s", status, wcTruncate(string(body), 200))
 				c.log.Warn("WebChannel returned non-200", zap.Int("status", status), zap.Int("attempt", attempt), zap.String("snippet", wcTruncate(string(body), 200)))
+				if status == http.StatusForbidden || status == http.StatusUnauthorized {
+					return nil, &UpstreamPermissionError{Msg: lastErr.Error()}
+				}
 				if status >= 500 {
 					continue
 				}
@@ -1351,6 +1386,16 @@ func (c *Client) ListModelsIDs() []string {
 		ids = append(ids, m.ID)
 	}
 	return ids
+}
+
+// ExtractStreamText returns cumulative answer text and reasoning text from
+// partial WebChannel wrb.fr lines so callers can emit live SSE deltas.
+func (c *Client) ExtractStreamText(raw string) (string, string) {
+	res, err := c.parseResponse(raw)
+	if err != nil || res == nil {
+		return "", ""
+	}
+	return res.Text, res.ReasoningText
 }
 
 // parseResponse parses Gemini's response format

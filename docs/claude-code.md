@@ -84,3 +84,16 @@ Runs `bin/gemini-web-to-api-v3` via LaunchAgent `com.zhouchenh.gemini-web-to-api
 Verified on this account:
 - 4 parallel chats sharing one `user_id`: 4 distinct Gemini chats, Phase 1 wall 19.8s vs 60.0s sum of individual calls; all 4 follow-up recalls correct in 11.6s wall.
 - 2 parallel real `claude -p` CLI processes (Neon, 3 turns each with Read tool calls): both exit 0 in 41s wall total, each returning its own file's secret (`ORCHID_111` / `TULIP_222`), on separate Gemini `cid`s.
+
+
+## v4: live SSE streaming, auto fast-routing, and WebChannel permission self-heal (port 4984)
+
+- **Stale-cookie status 7 (`The caller does not have permission`) fixed:** Google invalidates older `__Secure-1PSIDTS` values as cookies rotate (e.g. when Chrome also refreshes the session), and `processSession` responds with gRPC `PERMISSION_DENIED` code 7. Earlier builds mapped code 7 to HTTP 502 and retried 3 times per request forever with the same stale cookies and a 6h-cached API key/server token. v4:
+  - Maps `processSession` code 7 to HTTP **403** and code 16 to **401**, invalidates cached WebChannel config on permission errors, and caches WebChannel config for only **30 minutes**.
+  - On 401/403 from `processSession`, refreshes session cookies from Gemini (`recoverWebChannelSession`, serialized on `sessionMu` so concurrent callers share one refresh) and retries **once** immediately. Only if that fails returns `UpstreamPermissionError`, surfaced by `/v1/messages` as **HTTP 403 `permission_error`** instead of looping 3 retries per call.
+- **Live SSE streaming:** `/v1/messages` with `stream: true` now emits text/thinking deltas as Gemini WebChannel frames arrive (`WithLineCallback` → `OpenAIService` → `ClaudeService` block state machine). Tool-bridge JSON envelopes are never leaked as text — thinking summaries stream live during tool turns and final `text` / `tool_use` blocks are emitted cleanly. Session continuation applies to streaming requests too.
+- **Smart fast routing (`GEMINI_AUTO_ROUTE_SIMPLE`):** when enabled, tool-free prompts under ~8,000 characters that request a Neon model are routed to `gemini-4-helium` for roughly 2× faster answers; models containing `haiku` map to `gemini-4-helium`.
+
+### v4 instance on port 4984
+
+Runs `bin/gemini-web-to-api-v4` via LaunchAgent `com.zhouchenh.gemini-web-to-api-4984` with isolated `.runtime-4984/` (`PORT=4984`, same `API_KEY`, fresh cookies, `GEMINI_AUTO_ROUTE_SIMPLE=true`, `GEMINI_MAX_CONCURRENT=6`, `GEMINI_MAX_RETRIES=2`). Settings: `claude-code-4984.settings.json`.

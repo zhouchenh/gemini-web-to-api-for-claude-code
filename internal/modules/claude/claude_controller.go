@@ -170,6 +170,13 @@ func (h *ClaudeController) HandleMessages(c fiber.Ctx) error {
 				"error": fiber.Map{"type": "invalid_request_error", "message": modelErr.Error()},
 			})
 		}
+		var permErr *providers.UpstreamPermissionError
+		if errors.As(err, &permErr) {
+			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+				"type":  "error",
+				"error": fiber.Map{"type": "permission_error", "message": permErr.Error()},
+			})
+		}
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
 			"type":  "error",
 			"error": fiber.Map{"type": "api_error", "message": err.Error()},

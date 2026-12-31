@@ -125,6 +125,14 @@ type GenerateConfig struct {
 	Music                   *MusicConfig
 	Continuation            *SessionMetadata
 	TurnIndex               int
+	OnLine                  func(line string)
+}
+
+// WithLineCallback streams each WebChannel wrb.fr line as it arrives.
+func WithLineCallback(cb func(string)) GenerateOption {
+	return func(c *GenerateConfig) {
+		c.OnLine = cb
+	}
 }
 
 // WithSessionContinuation continues an existing Gemini Web conversation by ID

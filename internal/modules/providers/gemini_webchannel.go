@@ -31,7 +31,7 @@ const (
 	wcEndpoint   = "https://geminiweb-pa.clients6.google.com/v1/processSession"
 	wcAckWait    = 3 * time.Second
 	wcPromptGap  = 500 * time.Millisecond
-	wcKeyTTL     = 6 * time.Hour
+	wcKeyTTL     = 30 * time.Minute
 	wcUserAgent  = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
 	wcMaxTimeout = 4 * time.Minute
 )
@@ -63,11 +63,19 @@ func (e *wcStatusError) httpStatus() int {
 	switch e.Code {
 	case 16:
 		return http.StatusUnauthorized
+	case 7:
+		return http.StatusForbidden
 	case 400:
 		return http.StatusBadRequest
 	}
 	return http.StatusBadGateway
 }
+
+// UpstreamPermissionError reports Gemini Web rejecting the session credentials
+// (e.g. stale __Secure-1PSIDTS) with PERMISSION_DENIED.
+type UpstreamPermissionError struct{ Msg string }
+
+func (e *UpstreamPermissionError) Error() string { return e.Msg }
 
 var (
 	wcKeyRe         = regexp.MustCompile(`"d2zJAe"\s*:\s*"(AIza[0-9A-Za-z_-]{35})"`)
@@ -398,6 +406,35 @@ func wcParseStatus(p json.RawMessage) *wcStatusError {
 		return &wcStatusError{Code: obj.Error.Code, Msg: obj.Error.Message}
 	}
 	return &wcStatusError{Code: 2, Msg: wcTruncate(string(p), 200)}
+}
+
+// recoverWebChannelSession refreshes session cookies (especially __Secure-1PSIDTS)
+// after Gemini's processSession returns PERMISSION_DENIED (code 7). Concurrent
+// callers serialize on sessionMu and reuse a cookie header another goroutine
+// already refreshed.
+func (c *Client) recoverWebChannelSession(ctx context.Context, failedCookieHdr string) (string, error) {
+	c.sessionMu.Lock()
+	defer c.sessionMu.Unlock()
+
+	c.mu.RLock()
+	cur := c.cookieHeader
+	c.mu.RUnlock()
+	if cur != "" && cur != failedCookieHdr &&
+		cookieHeaderValue(cur, "__Secure-1PSID") == cookieHeaderValue(failedCookieHdr, "__Secure-1PSID") {
+		invalidateWebChannelConfig()
+		return cur, nil
+	}
+
+	invalidateWebChannelConfig()
+	refreshCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	if err := c.refreshSessionTokenCompat(refreshCtx); err != nil {
+		return "", err
+	}
+	c.mu.RLock()
+	fresh := c.cookieHeader
+	c.mu.RUnlock()
+	return fresh, nil
 }
 
 func wcTruncate(s string, n int) string {

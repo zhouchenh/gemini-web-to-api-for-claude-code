@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	"gemini-web-to-api/internal/commons/configs"
 	"gemini-web-to-api/internal/commons/models"
 	common "gemini-web-to-api/internal/commons/utils"
 	"gemini-web-to-api/internal/modules/claude/dto"
@@ -27,19 +28,24 @@ type openAIService interface {
 }
 
 type ClaudeService struct {
-	openai openAIService
-	log    *zap.Logger
+	openai        openAIService
+	log           *zap.Logger
+	autoFastRoute bool
 
 	sessionsMu sync.Mutex
 	sessions   *claudeSessionStore
 }
 
-func NewClaudeService(openaiSvc *openai.OpenAIService, log *zap.Logger) *ClaudeService {
-	return &ClaudeService{
+func NewClaudeService(openaiSvc *openai.OpenAIService, cfg *configs.Config, log *zap.Logger) *ClaudeService {
+	svc := &ClaudeService{
 		openai:   openaiSvc,
 		log:      log,
 		sessions: newClaudeSessionStore(""),
 	}
+	if cfg != nil {
+		svc.autoFastRoute = cfg.Gemini.AutoRouteSimple
+	}
+	return svc
 }
 
 func (s *ClaudeService) getSessions() *claudeSessionStore {
@@ -145,28 +151,60 @@ func (s *ClaudeService) toOpenAIRequest(req dto.MessageRequest) openai_dto.ChatC
 	return out
 }
 
+// applyFastRoute maps Claude Haiku names and (when enabled) small tool-free
+// Neon turns onto Helium for much faster answers.
+func (s *ClaudeService) applyFastRoute(req dto.MessageRequest) dto.MessageRequest {
+	base := strings.ToLower(strings.TrimSpace(req.Model))
+	if strings.Contains(base, "haiku") {
+		req.Model = "gemini-4-helium"
+		return req
+	}
+	if s.autoFastRoute && len(req.Tools) == 0 {
+		isNeon := strings.Contains(base, "neon") || base == "gemini-deeper-analysis"
+		if isNeon {
+			chars := 0
+			for _, m := range req.Messages {
+				chars += len([]rune(m.Content))
+			}
+			if chars < 8000 {
+				s.log.Info("Routing simple tool-free turn to fast Helium model", zap.String("requested_model", req.Model))
+				req.Model = "gemini-4-helium"
+			}
+		}
+	}
+	return req
+}
+
+func (s *ClaudeService) prepareTurn(req dto.MessageRequest) (lease *sessionLease, sendReq dto.MessageRequest, meta *providers.SessionMetadata, turn int, cont bool) {
+	store := s.getSessions()
+	lease = store.acquire(s.conversationKey(req), req.Model, req.Messages)
+	if lease.continuation {
+		deltaReq := req
+		deltaReq.Messages = req.Messages[lease.deltaStart:]
+		deltaReq.System = dto.AnthropicSystemContent{}
+		return lease, deltaReq, lease.prevMeta, lease.prevTurn, true
+	}
+	return lease, req, nil, 0, false
+}
+
 func (s *ClaudeService) GenerateMessage(ctx context.Context, req dto.MessageRequest) (*dto.MessageResponse, error) {
+	req = s.applyFastRoute(req)
 	if err := s.ValidateMessage(req); err != nil {
 		return nil, err
 	}
 
-	store := s.getSessions()
-	lease := store.acquire(s.conversationKey(req), req.Model, req.Messages)
+	lease, sendReq, meta, turn, isCont := s.prepareTurn(req)
 	defer lease.release()
 
-	if lease.continuation {
-		deltaMessages := req.Messages[lease.deltaStart:]
-		deltaReq := req
-		deltaReq.Messages = deltaMessages
-		deltaReq.System = dto.AnthropicSystemContent{}
-		resp, err := s.generateFromOpenAIWithContinuation(ctx, deltaReq, lease.prevMeta, lease.prevTurn)
+	if isCont {
+		resp, err := s.generateFromOpenAIWithContinuation(ctx, sendReq, meta, turn)
 		if err == nil && ctx.Err() == nil {
-			lease.finish(resp.SessionMeta, req.Messages, lease.prevTurn+1, resp)
+			lease.finish(resp.SessionMeta, req.Messages, turn+1, resp)
 			cid := ""
 			if resp.SessionMeta != nil {
 				cid = resp.SessionMeta.ConversationID
 			}
-			s.log.Info("Claude message completed", zap.Bool("continuation", true), zap.String("gemini_cid", cid), zap.Int("gemini_turn", lease.prevTurn+1), zap.String("model", resp.Model))
+			s.log.Info("Claude message completed", zap.Bool("continuation", true), zap.String("gemini_cid", cid), zap.Int("gemini_turn", turn+1), zap.String("model", resp.Model))
 			return resp, nil
 		}
 		if err != nil && ctx.Err() != nil {
@@ -210,6 +248,10 @@ func (s *ClaudeService) generateFromOpenAIRequest(ctx context.Context, openReq o
 		}
 		return nil, err
 	}
+	return buildAnthropicResponse(resp, requestedModel)
+}
+
+func buildAnthropicResponse(resp *openai_dto.ChatCompletionResponse, requestedModel string) (*dto.MessageResponse, error) {
 	if len(resp.Choices) == 0 {
 		return nil, fmt.Errorf("openai pipeline returned no choices")
 	}
@@ -314,12 +356,177 @@ func (s *ClaudeService) buildPrompt(req dto.MessageRequest) string {
 
 // GenerateMessageStream produces a complete Anthropic message and replays it as
 // Anthropic SSE events in Claude's expected wire format.
+// GenerateMessageStream streams text and thinking deltas live as Gemini
+// produces them, then appends tool_use blocks and closes with final usage.
 func (s *ClaudeService) GenerateMessageStream(ctx context.Context, req dto.MessageRequest, onEvent func(dto.StreamEvent) bool) error {
-	response, err := s.GenerateMessage(ctx, req)
-	if err != nil {
+	req = s.applyFastRoute(req)
+	if err := s.ValidateMessage(req); err != nil {
 		return err
 	}
-	return s.streamMessage(ctx, response, onEvent)
+
+	lease, contReq, contMeta, contTurn, isCont := s.prepareTurn(req)
+	defer lease.release()
+
+	msgID := "msg_" + uuid.NewString()
+	if !onEvent(dto.StreamEvent{
+		Type: "message_start",
+		Message: &dto.MessageResponse{
+			ID:      msgID,
+			Type:    "message",
+			Role:    "assistant",
+			Model:   req.Model,
+			Content: []dto.ConfigContent{},
+			Usage:   dto.Usage{InputTokens: s.CountTokens(req), OutputTokens: 0},
+		},
+	}) {
+		return ctx.Err()
+	}
+
+	var nextIdx, openIdx int
+	curType := ""
+	var streamedText, streamedThink strings.Builder
+
+	closeCur := func() {
+		if curType != "" {
+			onEvent(dto.StreamEvent{Type: "content_block_stop", Index: openIdx})
+			curType = ""
+		}
+	}
+	openBlock := func(typ string, block *dto.ConfigContent) {
+		if curType == typ {
+			return
+		}
+		closeCur()
+		openIdx = nextIdx
+		nextIdx++
+		curType = typ
+		b := *block
+		b.Type = typ
+		onEvent(dto.StreamEvent{Type: "content_block_start", Index: openIdx, ContentBlock: &b})
+	}
+
+	onDelta := func(textDelta, thinkDelta string) {
+		if thinkDelta != "" {
+			openBlock("thinking", &dto.ConfigContent{Type: "thinking"})
+			streamedThink.WriteString(thinkDelta)
+			onEvent(dto.StreamEvent{
+				Type: "content_block_delta", Index: openIdx,
+				DeltaField: &models.Delta{Type: "thinking_delta", Thinking: thinkDelta},
+			})
+		}
+		if textDelta != "" {
+			openBlock("text", &dto.ConfigContent{Type: "text"})
+			streamedText.WriteString(textDelta)
+			onEvent(dto.StreamEvent{
+				Type: "content_block_delta", Index: openIdx,
+				DeltaField: &models.Delta{Type: "text_delta", Text: textDelta},
+			})
+		}
+	}
+
+	call := func(m dto.MessageRequest, meta *providers.SessionMetadata, turn int) (*dto.MessageResponse, error) {
+		openReq := s.toOpenAIRequest(m)
+		if meta != nil && meta.ConversationID != "" {
+			openReq.Continuation = meta
+			openReq.TurnIndex = turn
+		}
+		openReq.OnTextDelta = onDelta
+		raw, err := s.openai.CreateChatCompletion(ctx, openReq)
+		if err != nil {
+			return nil, err
+		}
+		return buildAnthropicResponse(raw, m.Model)
+	}
+
+	var response *dto.MessageResponse
+	usedTurn := 1
+	if isCont {
+		resp, err := call(contReq, contMeta, contTurn)
+		if err == nil {
+			response = resp
+			usedTurn = contTurn + 1
+		} else if ctx.Err() != nil || nextIdx > 0 {
+			closeCur()
+			return err
+		} else {
+			s.log.Warn("Streaming continuation failed before output; starting fresh chat", zap.Error(err))
+		}
+	}
+	if response == nil {
+		resp, err := call(req, nil, 0)
+		if err != nil {
+			closeCur()
+			return err
+		}
+		response = resp
+		usedTurn = 1
+	}
+	closeCur()
+
+	lease.finish(response.SessionMeta, req.Messages, usedTurn, response)
+
+	emitFullBlock := func(c dto.ConfigContent) {
+		idx := nextIdx
+		nextIdx++
+		start := &dto.ConfigContent{Type: c.Type}
+		if c.Type == "tool_use" {
+			start.ID, start.Name = c.ID, c.Name
+		}
+		onEvent(dto.StreamEvent{Type: "content_block_start", Index: idx, ContentBlock: start})
+		switch c.Type {
+		case "thinking":
+			onEvent(dto.StreamEvent{Type: "content_block_delta", Index: idx, DeltaField: &models.Delta{Type: "thinking_delta", Thinking: c.Thinking}})
+		case "text":
+			onEvent(dto.StreamEvent{Type: "content_block_delta", Index: idx, DeltaField: &models.Delta{Type: "text_delta", Text: c.Text}})
+		case "tool_use":
+			in := c.Input
+			if in == nil {
+				in = map[string]interface{}{}
+			}
+			b, _ := json.Marshal(in)
+			onEvent(dto.StreamEvent{Type: "content_block_delta", Index: idx, DeltaField: &models.Delta{Type: "input_json_delta", PartialJSON: string(b)}})
+		}
+		onEvent(dto.StreamEvent{Type: "content_block_stop", Index: idx})
+	}
+
+	for _, c := range response.Content {
+		switch c.Type {
+		case "thinking":
+			if streamedThink.Len() > 0 {
+				continue // thinking summaries were already streamed live
+			}
+			if strings.TrimSpace(c.Thinking) != "" {
+				emitFullBlock(c)
+			}
+		case "text":
+			rest := ""
+			if strings.HasPrefix(c.Text, streamedText.String()) {
+				rest = strings.TrimPrefix(c.Text, streamedText.String())
+			}
+			if rest != "" {
+				emitFullBlock(dto.ConfigContent{Type: "text", Text: rest})
+			}
+		case "tool_use":
+			emitFullBlock(c)
+		}
+	}
+	if nextIdx == 0 {
+		emitFullBlock(dto.ConfigContent{Type: "text", Text: ""})
+	}
+
+	usage := response.Usage
+	onEvent(dto.StreamEvent{
+		Type:       "message_delta",
+		DeltaField: &models.Delta{StopReason: response.StopReason},
+		UsageField: &usage,
+	})
+	onEvent(dto.StreamEvent{Type: "message_stop"})
+	cid := ""
+	if response.SessionMeta != nil {
+		cid = response.SessionMeta.ConversationID
+	}
+	s.log.Info("Claude stream completed", zap.Bool("continuation", usedTurn > 1), zap.String("gemini_cid", cid), zap.Int("gemini_turn", usedTurn), zap.String("model", response.Model))
+	return nil
 }
 
 // streamMessage replays a finished message as Claude stream events.

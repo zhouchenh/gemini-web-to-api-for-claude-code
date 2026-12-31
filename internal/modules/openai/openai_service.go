@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"gemini-web-to-api/internal/commons/models"
@@ -131,6 +132,35 @@ func (s *OpenAIService) CreateChatCompletion(ctx context.Context, req dto.ChatCo
 	opts := []providers.GenerateOption{providers.WithThinkingLevel(geminiThinkingLevel(req.ReasoningEffort))}
 	if req.Continuation != nil && req.Continuation.ConversationID != "" {
 		opts = append(opts, providers.WithSessionContinuation(req.Continuation, req.TurnIndex))
+	}
+	if req.OnTextDelta != nil {
+		var mu sync.Mutex
+		var acc strings.Builder
+		var sentText, sentThink string
+		opts = append(opts, providers.WithLineCallback(func(line string) {
+			mu.Lock()
+			acc.WriteString(line)
+			acc.WriteByte('\n')
+			fullText, fullThink := s.client.ExtractStreamText(acc.String())
+			var dText, dThink string
+			if strings.HasPrefix(fullText, sentText) {
+				dText = fullText[len(sentText):]
+				sentText = fullText
+			}
+			if strings.HasPrefix(fullThink, sentThink) {
+				dThink = fullThink[len(sentThink):]
+				sentThink = fullThink
+			}
+			mu.Unlock()
+			// Tool-bridge replies are a JSON envelope until parsed; never leak
+			// partial JSON as assistant text. Stream thinking summaries live.
+			if req.HasToolsEnabled() {
+				dText = ""
+			}
+			if dText != "" || dThink != "" {
+				req.OnTextDelta(dText, dThink)
+			}
+		}))
 	}
 	if req.Model != "" {
 		opts = append(opts, providers.WithModel(req.Model))
