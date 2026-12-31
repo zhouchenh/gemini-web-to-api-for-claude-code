@@ -21,6 +21,7 @@ func TestAPIKeyAuthProtectsProtocolRoutes(t *testing.T) {
 	app.Post("/claude/v1/messages", okHandler)
 	app.Post("/v1/messages", okHandler)
 	app.Post("/openai/v1/chat/completions", okHandler)
+	app.Get("/v1/chats", okHandler)
 
 	cases := []struct {
 		name   string
@@ -33,12 +34,15 @@ func TestAPIKeyAuthProtectsProtocolRoutes(t *testing.T) {
 		{"bearer accepted", "/claude/v1/messages", map[string]string{"Authorization": "Bearer test-secret-key"}, http.StatusOK},
 		{"x-api-key accepted", "/v1/messages", map[string]string{"x-api-key": "test-secret-key"}, http.StatusOK},
 		{"openai protected", "/openai/v1/chat/completions", nil, http.StatusUnauthorized},
+		{"root v1 protected", "/v1/messages", nil, http.StatusUnauthorized},
 		{"health public", "/health", nil, http.StatusOK},
+		{"chats protected without key", "/v1/chats", nil, http.StatusUnauthorized},
+		{"chats with bearer key", "/v1/chats", map[string]string{"Authorization": "Bearer test-secret-key"}, http.StatusOK},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, tc.path, nil)
-			if tc.path == "/health" {
+			if tc.path == "/health" || tc.path == "/v1/chats" {
 				req.Method = http.MethodGet
 			}
 			for k, v := range tc.header {

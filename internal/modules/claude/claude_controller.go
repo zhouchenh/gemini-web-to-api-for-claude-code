@@ -102,6 +102,21 @@ func (h *ClaudeController) HandleMessages(c fiber.Ctx) error {
 			"error": fiber.Map{"type": "invalid_request_error", "message": "Invalid JSON body"},
 		})
 	}
+	if req.Metadata == nil {
+		req.Metadata = map[string]interface{}{}
+	}
+	if cid := c.Get("X-Conversation-Id"); cid != "" {
+		if _, exists := req.Metadata["conversation_id"]; !exists {
+			req.Metadata["conversation_id"] = cid
+		}
+	}
+	if _, exists := req.Metadata["user_id"]; !exists {
+		if sid := c.Get("X-Claude-Code-Session-Id"); sid != "" {
+			req.Metadata["user_id"] = "claude-session:" + sid
+		} else if sid := c.Get("X-Session-Id"); sid != "" {
+			req.Metadata["user_id"] = "session:" + sid
+		}
+	}
 	if err := h.service.ValidateMessage(req); err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 			"type": "error", "error": fiber.Map{"type": "invalid_request_error", "message": err.Error()},
@@ -187,10 +202,16 @@ func (h *ClaudeController) HandleCountTokens(c fiber.Ctx) error {
 	})
 }
 
+// HandleListChats returns active multi-chat sessions mapped to Gemini chat IDs.
+func (h *ClaudeController) HandleListChats(c fiber.Ctx) error {
+	return c.JSON(fiber.Map{"data": h.service.ListChats()})
+}
+
 // Register registers the Claude routes onto the provided group
 func (c *ClaudeController) Register(group fiber.Router) {
 	group.Get("/models", c.HandleModels)
 	group.Get("/models/:model_id", c.HandleModelByID)
+	group.Get("/chats", c.HandleListChats)
 	group.Post("/messages", c.HandleMessages)
 	group.Post("/messages/count_tokens", c.HandleCountTokens)
 }

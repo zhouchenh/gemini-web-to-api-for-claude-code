@@ -68,3 +68,19 @@ The original server on port 4981 (binary `bin/gemini-web-to-api`, LaunchAgent `c
 - Binary: `bin/gemini-web-to-api-v2`
 - LaunchAgent: `com.zhouchenh.gemini-web-to-api-4982` (`WorkingDirectory` = `.runtime-4982`, own `.env` and `.cookies`, `PORT=4982`, same `API_KEY` as `.env`, `GEMINI_MAX_CONCURRENT=2`, 300–900 ms pacing)
 - Claude Code settings for it: `claude-code-4982.settings.json` (base URL `http://127.0.0.1:4982` or `http://192.168.65.66:4982`)
+
+
+## Multi-chat and parallel multi-agent execution (v3, port 4983)
+
+- **Isolated multi-chat sessions:** `ClaudeService` keeps a branch store keyed by explicit `conversation_id` (or header `X-Conversation-Id`), else `metadata.user_id` (or `X-Claude-Code-Session-Id` / `X-Session-Id`), else first user message. Each branch maps to its own Gemini `cid` and tracks its own turn counter, `tok26`, and the assistant reply fingerprint it produced. Requests only continue a branch when both the user-turn prefix and the preceding assistant reply match — so parallel subagents that share `metadata.user_id` get separate Gemini chats and never interleave into one another's history. `/compact` or history edits start a new branch automatically.
+- **Persistence:** Branch state is atomically persisted to `.cookies/claude-sessions.json` inside the server's working directory (override with `CLAUDE_SESSIONS_FILE`), so chat bindings survive restarts of that server.
+- **Lease-based parallelism:** `store.acquire` leases an idle branch for the duration of a turn; different chats hold different branches and generate in parallel without a store-wide lock. Set `GEMINI_MAX_CONCURRENT` (e.g. `6`) and modest `GEMINI_MIN_GAP_MS`/`MAX_GAP_MS` for parallel multi-agent runs.
+- **Inspect active chats:** `GET /v1/chats` (also `/claude/v1/chats`, same API-key auth) returns active branches with `gemini_cid`, `turn`, `in_use`, `model`, and `user_turns`.
+
+### v3 test instance on port 4983
+
+Runs `bin/gemini-web-to-api-v3` via LaunchAgent `com.zhouchenh.gemini-web-to-api-4983` with isolated working directory `.runtime-4983/` (`PORT=4983`, same `API_KEY`, `GEMINI_MAX_CONCURRENT=6`, 100–300 ms pacing). Settings for it: `claude-code-4983.settings.json`.
+
+Verified on this account:
+- 4 parallel chats sharing one `user_id`: 4 distinct Gemini chats, Phase 1 wall 19.8s vs 60.0s sum of individual calls; all 4 follow-up recalls correct in 11.6s wall.
+- 2 parallel real `claude -p` CLI processes (Neon, 3 turns each with Read tool calls): both exit 0 in 41s wall total, each returning its own file's secret (`ORCHID_111` / `TULIP_222`), on separate Gemini `cid`s.

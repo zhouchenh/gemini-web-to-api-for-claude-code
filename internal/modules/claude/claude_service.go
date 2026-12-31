@@ -38,7 +38,7 @@ func NewClaudeService(openaiSvc *openai.OpenAIService, log *zap.Logger) *ClaudeS
 	return &ClaudeService{
 		openai:   openaiSvc,
 		log:      log,
-		sessions: newClaudeSessionStore(),
+		sessions: newClaudeSessionStore(""),
 	}
 }
 
@@ -46,9 +46,14 @@ func (s *ClaudeService) getSessions() *claudeSessionStore {
 	s.sessionsMu.Lock()
 	defer s.sessionsMu.Unlock()
 	if s.sessions == nil {
-		s.sessions = newClaudeSessionStore()
+		s.sessions = newClaudeSessionStore("")
 	}
 	return s.sessions
+}
+
+// ListChats returns active and persisted chat branches for inspection.
+func (s *ClaudeService) ListChats() []chatSessionInfo {
+	return s.getSessions().list()
 }
 
 func (s *ClaudeService) ListModels() []providers.ModelInfo {
@@ -146,25 +151,22 @@ func (s *ClaudeService) GenerateMessage(ctx context.Context, req dto.MessageRequ
 	}
 
 	store := s.getSessions()
-	sess := store.get(s.conversationKey(req) + "|model:" + req.Model)
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
+	lease := store.acquire(s.conversationKey(req), req.Model, req.Messages)
+	defer lease.release()
 
-	userFPs := userFingerprints(req.Messages)
-	continuation := sess.canContinue(req.Model, userFPs)
-	if continuation {
-		deltaMessages := req.Messages[sessionDeltaStart(req.Messages, len(sess.userFPs)):]
+	if lease.continuation {
+		deltaMessages := req.Messages[lease.deltaStart:]
 		deltaReq := req
 		deltaReq.Messages = deltaMessages
 		deltaReq.System = dto.AnthropicSystemContent{}
-		resp, err := s.generateFromOpenAIWithContinuation(ctx, deltaReq, sess.meta, sess.turn)
+		resp, err := s.generateFromOpenAIWithContinuation(ctx, deltaReq, lease.prevMeta, lease.prevTurn)
 		if err == nil && ctx.Err() == nil {
-			sess.record(req.Model, userFPs, resp.SessionMeta, sess.turn+1)
+			lease.finish(resp.SessionMeta, req.Messages, lease.prevTurn+1, resp)
 			cid := ""
-			if sess.meta != nil {
-				cid = sess.meta.ConversationID
+			if resp.SessionMeta != nil {
+				cid = resp.SessionMeta.ConversationID
 			}
-			s.log.Info("Claude message completed", zap.Bool("continuation", true), zap.String("gemini_cid", cid), zap.Int("gemini_turn", sess.turn), zap.String("model", resp.Model))
+			s.log.Info("Claude message completed", zap.Bool("continuation", true), zap.String("gemini_cid", cid), zap.Int("gemini_turn", lease.prevTurn+1), zap.String("model", resp.Model))
 			return resp, nil
 		}
 		if err != nil && ctx.Err() != nil {
@@ -177,10 +179,10 @@ func (s *ClaudeService) GenerateMessage(ctx context.Context, req dto.MessageRequ
 	if err != nil {
 		return nil, err
 	}
-	sess.record(req.Model, userFPs, resp.SessionMeta, 1)
+	lease.finish(resp.SessionMeta, req.Messages, 1, resp)
 	cid := ""
-	if sess.meta != nil {
-		cid = sess.meta.ConversationID
+	if resp.SessionMeta != nil {
+		cid = resp.SessionMeta.ConversationID
 	}
 	s.log.Info("Claude message completed", zap.Bool("continuation", false), zap.String("gemini_cid", cid), zap.Int("gemini_turn", 1), zap.String("model", resp.Model))
 	return resp, nil
