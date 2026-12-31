@@ -123,7 +123,7 @@ func (h *ClaudeController) HandleMessages(c fiber.Ctx) error {
 		c.Set("X-Accel-Buffering", "no")
 
 		server.SetBodyStreamWriter(c, func(w *bufio.Writer) {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 			defer cancel()
 
 			err := h.service.GenerateMessageStream(ctx, req, func(ev dto.StreamEvent) bool {
@@ -151,7 +151,7 @@ func (h *ClaudeController) HandleMessages(c fiber.Ctx) error {
 	}
 
 	// Non-streaming mode; cancel upstream work if the client disconnects.
-	ctx, cancel := context.WithTimeout(c.Context(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(c.Context(), 10*time.Minute)
 	defer cancel()
 
 	response, err := h.service.GenerateMessage(ctx, req)

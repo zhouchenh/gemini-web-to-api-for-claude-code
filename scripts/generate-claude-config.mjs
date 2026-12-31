@@ -30,7 +30,7 @@ const mainModel = 'gemini-4-neon[1m]';
 const settings = {
   $schema: 'https://json.schemastore.org/claude-code-settings.json',
   model: mainModel,
-  autoCompactWindow: 900000,
+  autoCompactWindow: 700000,
   env: {
     ANTHROPIC_BASE_URL: baseUrl,
     ANTHROPIC_AUTH_TOKEN: apiKey,
@@ -39,7 +39,7 @@ const settings = {
     ANTHROPIC_DEFAULT_SONNET_MODEL: mainModel,
     ANTHROPIC_DEFAULT_HAIKU_MODEL: 'gemini-4-helium',
     ANTHROPIC_SMALL_FAST_MODEL: 'gemini-4-helium',
-    CLAUDE_CODE_AUTO_COMPACT_WINDOW: '900000',
+    CLAUDE_CODE_AUTO_COMPACT_WINDOW: '700000',
     CLAUDE_CODE_MAX_OUTPUT_TOKENS: '64000',
     MAX_THINKING_TOKENS: '16000',
   },

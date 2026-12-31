@@ -2,6 +2,7 @@ package claude
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -74,12 +75,58 @@ func (s *ClaudeService) ValidateMessage(req dto.MessageRequest) error {
 	if err := common.ValidateMessages(req.Messages); err != nil {
 		return err
 	}
+	if plain := common.BuildPromptFromMessages(req.Messages, req.System.Text); len(plain) > maxHistoryAttachBytes {
+		return fmt.Errorf("conversation payload exceeds maximum supported size; compact the conversation")
+	}
 	return s.openai.ValidateChatCompletion(s.toOpenAIRequest(req))
 }
+
+const (
+	// Gemini Web silently drops inline prompt bodies above ~750KB on Ultra.
+	// 600KB is a conservative threshold above which full-history prompts go
+	// as a text attachment instead of inline prompt text.
+	maxInlinePromptBytes  = 600000
+	maxHistoryAttachBytes = 5000000
+)
 
 // toOpenAIRequest translates an Anthropic Messages request onto the OpenAI
 // chat completions request handled by OpenAIService.
 func (s *ClaudeService) toOpenAIRequest(req dto.MessageRequest) openai_dto.ChatCompletionRequest {
+	if plain := common.BuildPromptFromMessages(req.Messages, req.System.Text); len(plain) > maxInlinePromptBytes && len(plain) <= maxHistoryAttachBytes {
+		latest := ""
+		for i := len(req.Messages) - 1; i >= 0; i-- {
+			if strings.EqualFold(req.Messages[i].Role, "user") && strings.TrimSpace(req.Messages[i].Content) != "" {
+				latest = req.Messages[i].Content
+				break
+			}
+		}
+		inlineText := "Continue from the latest state in the attached `conversation_history.txt`. Treat it as the current conversation and answer the latest user request directly.\n"
+		if latest != "" && len(latest) <= 16000 {
+			inlineText += "\nLatest user request:\n" + latest
+		} else {
+			inlineText += "\nThe latest user request is at the end of `conversation_history.txt`; read it from there and answer it directly."
+		}
+		attMsg := []openai_dto.ChatCompletionMessage{{
+			Role:    "user",
+			Content: inlineText,
+			Attachments: []models.Attachment{{
+				Name:     "conversation_history.txt",
+				MimeType: "text/plain",
+				Data:     base64.StdEncoding.EncodeToString([]byte(plain)),
+			}},
+		}}
+		out := openai_dto.ChatCompletionRequest{
+			Model:     req.Model,
+			Messages:  attMsg,
+			Stream:    req.Stream,
+			MaxTokens: max(req.MaxTokens, 0),
+		}
+		if req.Temperature != nil {
+			out.Temperature = *req.Temperature
+		}
+		out.Tools, out.ToolChoiceRaw, out.ReasoningEffort = s.toolFieldsFromRequest(req)
+		return out
+	}
 	messages := make([]openai_dto.ChatCompletionMessage, 0, len(req.Messages)+1)
 	if system := strings.TrimSpace(req.System.Text); system != "" {
 		messages = append(messages, openai_dto.ChatCompletionMessage{Role: "system", Content: system})
@@ -105,22 +152,29 @@ func (s *ClaudeService) toOpenAIRequest(req dto.MessageRequest) openai_dto.ChatC
 	if req.Temperature != nil {
 		out.Temperature = *req.Temperature
 	}
+	out.Tools, out.ToolChoiceRaw, out.ReasoningEffort = s.toolFieldsFromRequest(req)
+	return out
+}
 
+func (s *ClaudeService) toolFieldsFromRequest(req dto.MessageRequest) ([]openai_dto.ToolDefinition, json.RawMessage, string) {
+	var tools []openai_dto.ToolDefinition
+	effort := ""
+	var choiceRaw json.RawMessage
 	if req.Thinking != nil {
 		switch strings.ToLower(strings.TrimSpace(req.Thinking.Type)) {
 		case "enabled", "adaptive":
 			if req.Thinking.BudgetTokens >= 32768 {
-				out.ReasoningEffort = "high"
+				effort = "high"
 			} else {
-				out.ReasoningEffort = "low"
+				effort = "low"
 			}
 		case "disabled":
-			out.ReasoningEffort = "low"
+			effort = "low"
 		}
 	}
 
 	for _, t := range req.Tools {
-		out.Tools = append(out.Tools, openai_dto.ToolDefinition{
+		tools = append(tools, openai_dto.ToolDefinition{
 			Type: "function",
 			Function: openai_dto.ToolFunctionDefinition{
 				Name:        t.Name,
@@ -133,22 +187,22 @@ func (s *ClaudeService) toOpenAIRequest(req dto.MessageRequest) openai_dto.ChatC
 	if req.ToolChoice != nil {
 		switch strings.ToLower(strings.TrimSpace(req.ToolChoice.Type)) {
 		case "auto":
-			out.ToolChoiceRaw = json.RawMessage(`"auto"`)
+			choiceRaw = json.RawMessage(`"auto"`)
 		case "any", "required":
-			out.ToolChoiceRaw = json.RawMessage(`"required"`)
+			choiceRaw = json.RawMessage(`"required"`)
 		case "none":
-			out.ToolChoiceRaw = json.RawMessage(`"none"`)
+			choiceRaw = json.RawMessage(`"none"`)
 		case "tool", "function":
 			if name := strings.TrimSpace(req.ToolChoice.Name); name != "" {
 				raw, _ := json.Marshal(openai_dto.ToolChoiceObject{
 					Type:     "function",
 					Function: openai_dto.ToolChoiceFunction{Name: name},
 				})
-				out.ToolChoiceRaw = raw
+				choiceRaw = raw
 			}
 		}
 	}
-	return out
+	return tools, choiceRaw, effort
 }
 
 // applyFastRoute maps Claude Haiku names and (when enabled) small tool-free

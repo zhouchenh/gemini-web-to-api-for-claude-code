@@ -35,7 +35,7 @@ const (
 	wcPromptGap  = 500 * time.Millisecond
 	wcKeyTTL     = 30 * time.Minute
 	wcUserAgent  = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
-	wcMaxTimeout = 4 * time.Minute
+	wcMaxTimeout = 8 * time.Minute
 )
 
 type webChannelGenerateRequest struct {

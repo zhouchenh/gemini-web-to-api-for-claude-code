@@ -105,3 +105,10 @@ Runs `bin/gemini-web-to-api-v4` via LaunchAgent `com.zhouchenh.gemini-web-to-api
 - Tool-bridge retry budget configurable via `GEMINI_TOOL_BRIDGE_MAX_ATTEMPTS` (set to `2` on 4984 instead of 3).
 - Live clean `"content"` text streaming during tool-enabled prose replies via an incremental JSON-string boundary extractor (streams exact decoded text while never leaking bridge JSON syntax or partial escapes; tool_calls envelopes still emit `tool_use` blocks only).
 - Verified: thinking wire value 1 is already Neon's fastest mode (wire 0 measured slower, ~10.8s vs ~9.0s committed); Neon's ~10–13s thinking prefill remains Google's floor on Neon.
+
+
+## Long-conversation limits and model-routing honesty (2026-12-31 fix)
+
+- Silent Neon→Helium auto-routing is disabled by default and set to `GEMINI_AUTO_ROUTE_SIMPLE=false` on port 4984. An explicit `gemini-4-neon` request always runs on Neon (`gemini-4-neon` in response `model`); Haiku model names still map to `gemini-4-helium`.
+- Gemini Web inline prompt limit on Ultra is ~700–780 KB of body text: above that Google can silently drop the prompt (HTTP 200 with generic greeting) or return bare `[3]` INVALID_ARGUMENT, while paid total context tops out around ~900k tokens. Full-history / new-chat prompts larger than **600 KB** are now uploaded as a `conversation_history.txt` attachment (with the latest user request also included inline) instead of sent inline; above 5 MB the server returns a clean local error ID asking to compact.
+- Recommended Claude Code `autoCompactWindow` on 4984 settings is now **700,000** (`CLAUDE_CODE_AUTO_COMPACT_WINDOW: "700000"`), triggering compaction around ~667k tokens so native chats compact well before Gemini Web's ~900k context ceiling. Raise turn timeouts on 4984: WebChannel 8 min, HTTP handler 10 min for slow big-context turns.
