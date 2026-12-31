@@ -66,3 +66,5 @@ examples/generated_canvas_*
 examples/generated_music_*
 logs/
 claude-code.lan.settings.json
+.runtime-*/
+claude-code-4982.settings.json

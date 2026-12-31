@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	"gemini-web-to-api/internal/commons/models"
 	common "gemini-web-to-api/internal/commons/utils"
@@ -28,13 +29,26 @@ type openAIService interface {
 type ClaudeService struct {
 	openai openAIService
 	log    *zap.Logger
+
+	sessionsMu sync.Mutex
+	sessions   *claudeSessionStore
 }
 
 func NewClaudeService(openaiSvc *openai.OpenAIService, log *zap.Logger) *ClaudeService {
 	return &ClaudeService{
-		openai: openaiSvc,
-		log:    log,
+		openai:   openaiSvc,
+		log:      log,
+		sessions: newClaudeSessionStore(),
 	}
+}
+
+func (s *ClaudeService) getSessions() *claudeSessionStore {
+	s.sessionsMu.Lock()
+	defer s.sessionsMu.Unlock()
+	if s.sessions == nil {
+		s.sessions = newClaudeSessionStore()
+	}
+	return s.sessions
 }
 
 func (s *ClaudeService) ListModels() []providers.ModelInfo {
@@ -84,10 +98,10 @@ func (s *ClaudeService) toOpenAIRequest(req dto.MessageRequest) openai_dto.ChatC
 	if req.Thinking != nil {
 		switch strings.ToLower(strings.TrimSpace(req.Thinking.Type)) {
 		case "enabled", "adaptive":
-			if req.Thinking.BudgetTokens >= 16000 {
+			if req.Thinking.BudgetTokens >= 32768 {
 				out.ReasoningEffort = "high"
 			} else {
-				out.ReasoningEffort = "medium"
+				out.ReasoningEffort = "low"
 			}
 		case "disabled":
 			out.ReasoningEffort = "low"
@@ -130,11 +144,63 @@ func (s *ClaudeService) GenerateMessage(ctx context.Context, req dto.MessageRequ
 	if err := s.ValidateMessage(req); err != nil {
 		return nil, err
 	}
-	return s.generateFromOpenAI(ctx, req)
+
+	store := s.getSessions()
+	sess := store.get(s.conversationKey(req) + "|model:" + req.Model)
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+
+	userFPs := userFingerprints(req.Messages)
+	continuation := sess.canContinue(req.Model, userFPs)
+	if continuation {
+		deltaMessages := req.Messages[sessionDeltaStart(req.Messages, len(sess.userFPs)):]
+		deltaReq := req
+		deltaReq.Messages = deltaMessages
+		deltaReq.System = dto.AnthropicSystemContent{}
+		resp, err := s.generateFromOpenAIWithContinuation(ctx, deltaReq, sess.meta, sess.turn)
+		if err == nil && ctx.Err() == nil {
+			sess.record(req.Model, userFPs, resp.SessionMeta, sess.turn+1)
+			cid := ""
+			if sess.meta != nil {
+				cid = sess.meta.ConversationID
+			}
+			s.log.Info("Claude message completed", zap.Bool("continuation", true), zap.String("gemini_cid", cid), zap.Int("gemini_turn", sess.turn), zap.String("model", resp.Model))
+			return resp, nil
+		}
+		if err != nil && ctx.Err() != nil {
+			return nil, err
+		}
+		s.log.Warn("Gemini conversation continuation failed; starting a fresh chat", zap.Error(err))
+	}
+
+	resp, err := s.generateFromOpenAIWithContinuation(ctx, req, nil, 0)
+	if err != nil {
+		return nil, err
+	}
+	sess.record(req.Model, userFPs, resp.SessionMeta, 1)
+	cid := ""
+	if sess.meta != nil {
+		cid = sess.meta.ConversationID
+	}
+	s.log.Info("Claude message completed", zap.Bool("continuation", false), zap.String("gemini_cid", cid), zap.Int("gemini_turn", 1), zap.String("model", resp.Model))
+	return resp, nil
+}
+
+func (s *ClaudeService) generateFromOpenAIWithContinuation(ctx context.Context, req dto.MessageRequest, meta *providers.SessionMetadata, turn int) (*dto.MessageResponse, error) {
+	openReq := s.toOpenAIRequest(req)
+	if meta != nil && meta.ConversationID != "" {
+		openReq.Continuation = meta
+		openReq.TurnIndex = turn
+	}
+	return s.generateFromOpenAIRequest(ctx, openReq, req.Model)
 }
 
 func (s *ClaudeService) generateFromOpenAI(ctx context.Context, req dto.MessageRequest) (*dto.MessageResponse, error) {
-	resp, err := s.openai.CreateChatCompletion(ctx, s.toOpenAIRequest(req))
+	return s.generateFromOpenAIWithContinuation(ctx, req, nil, 0)
+}
+
+func (s *ClaudeService) generateFromOpenAIRequest(ctx context.Context, openReq openai_dto.ChatCompletionRequest, requestedModel string) (*dto.MessageResponse, error) {
+	resp, err := s.openai.CreateChatCompletion(ctx, openReq)
 	if err != nil {
 		var modelErr *providers.ModelSelectionError
 		if errors.As(err, &modelErr) {
@@ -191,16 +257,17 @@ func (s *ClaudeService) generateFromOpenAI(ctx context.Context, req dto.MessageR
 
 	model := resp.Model
 	if model == "" {
-		model = req.Model
+		model = requestedModel
 	}
 	return &dto.MessageResponse{
-		ID:         "msg_" + uuid.NewString(),
-		Type:       "message",
-		Role:       "assistant",
-		Model:      model,
-		Content:    content,
-		StopReason: stopReason,
-		Usage:      dto.Usage{InputTokens: resp.Usage.PromptTokens, OutputTokens: resp.Usage.CompletionTokens},
+		ID:          "msg_" + uuid.NewString(),
+		Type:        "message",
+		Role:        "assistant",
+		Model:       model,
+		Content:     content,
+		StopReason:  stopReason,
+		Usage:       dto.Usage{InputTokens: resp.Usage.PromptTokens, OutputTokens: resp.Usage.CompletionTokens},
+		SessionMeta: resp.SessionMeta,
 	}, nil
 }
 

@@ -298,6 +298,14 @@ func geminiAccountCapacity(tierValue, capabilityValue any) (int, int) {
 	}
 }
 
+func isGemini4Codename(category string) bool {
+	switch strings.ToLower(strings.TrimSpace(category)) {
+	case "neon", "helium", "carbon", "argon", "hydrogen", "krypton", "xenon":
+		return true
+	}
+	return false
+}
+
 func geminiModelNames(modelID, category, display string) (string, []string) {
 	aliases := make(map[string]bool)
 	add := func(value string) {
@@ -324,8 +332,9 @@ func geminiModelNames(modelID, category, display string) (string, []string) {
 		add(slug(value))
 		add(prefix(strings.TrimPrefix(slug(value), "gemini-")))
 	}
-	if strings.EqualFold(category, "neon") {
-		add("gemini-4-neon")
+	codenameModel := isGemini4Codename(category)
+	if codenameModel {
+		add("gemini-4-" + slug(category))
 	}
 	if category != "" {
 		if version := geminiVersionPattern.FindStringSubmatch(display); len(version) > 1 {
@@ -333,13 +342,20 @@ func geminiModelNames(modelID, category, display string) (string, []string) {
 			add("gemini-" + version[1] + "-" + slug(category))
 		}
 	}
-	nameSource := display
-	if nameSource == "" {
-		nameSource = category
-	}
-	name := prefix(strings.TrimPrefix(slug(nameSource), "gemini-"))
-	if nameSource == "" {
-		name = prefix(strings.ToLower(modelID))
+	name := ""
+	if codenameModel {
+		// Gemini 4 picker labels ("Deeper analysis", "Everyday help", ...) are UI
+		// labels, not model IDs. Use the model family codename as the canonical ID.
+		name = "gemini-4-" + slug(category)
+	} else {
+		nameSource := display
+		if nameSource == "" {
+			nameSource = category
+		}
+		name = prefix(strings.TrimPrefix(slug(nameSource), "gemini-"))
+		if nameSource == "" {
+			name = prefix(strings.ToLower(modelID))
+		}
 	}
 	add(name)
 	result := make([]string, 0, len(aliases))

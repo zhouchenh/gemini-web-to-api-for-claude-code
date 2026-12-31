@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	models "gemini-web-to-api/internal/commons/models"
+	"gemini-web-to-api/internal/modules/providers"
 )
 
 // MessageRequest represents the specialized Claude request body
@@ -19,6 +20,7 @@ type MessageRequest struct {
 	Temperature   *float32               `json:"temperature,omitempty"`
 	Thinking      *ThinkingConfig        `json:"thinking,omitempty"`
 	StopSequences []string               `json:"stop_sequences,omitempty"`
+	Metadata      map[string]interface{} `json:"metadata,omitempty"`
 }
 
 // ThinkingConfig mirrors Anthropic's thinking parameter.
@@ -51,6 +53,8 @@ type MessageResponse struct {
 	Usage      Usage           `json:"usage"`
 	// Canvases lists files written by Gemini's Canvas tool ("-canvas" models).
 	Canvases []models.CanvasFile `json:"canvases,omitempty"`
+	// SessionMeta carries upstream chat IDs for continuation (never serialized).
+	SessionMeta *providers.SessionMetadata `json:"-"`
 }
 
 // Usage represents Anthropic token usage

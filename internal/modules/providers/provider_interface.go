@@ -123,6 +123,17 @@ type GenerateConfig struct {
 	Video                   *VideoConfig
 	Canvas                  bool
 	Music                   *MusicConfig
+	Continuation            *SessionMetadata
+	TurnIndex               int
+}
+
+// WithSessionContinuation continues an existing Gemini Web conversation by ID
+// (turn indexes the turn inside that conversation, starting at 0).
+func WithSessionContinuation(meta *SessionMetadata, turn int) GenerateOption {
+	return func(c *GenerateConfig) {
+		c.Continuation = meta
+		c.TurnIndex = turn
+	}
 }
 
 // InputFile is an in-memory file to upload with a generation request.

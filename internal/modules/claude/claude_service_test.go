@@ -1,8 +1,8 @@
 package claude
 
 import (
-	"bytes"
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"strings"
@@ -64,7 +64,7 @@ func TestClaudeSSEChunkFormat(t *testing.T) {
 	log := zap.NewNop()
 
 	ev := dto.StreamEvent{
-		Type: "content_block_delta",
+		Type:  "content_block_delta",
 		Index: 0,
 	}
 

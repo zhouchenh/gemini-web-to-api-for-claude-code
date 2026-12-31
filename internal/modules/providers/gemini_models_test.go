@@ -76,16 +76,47 @@ func TestParseGeminiModelsUsesAccountModelIdentity(t *testing.T) {
 
 func TestResolveGeminiModelNeonAliases(t *testing.T) {
 	neonName, neonAliases := geminiModelNames("797f3d0293f288ad", "Neon", "Deeper analysis")
+	if neonName != "gemini-4-neon" {
+		t.Fatalf("canonical Neon ID = %q, want gemini-4-neon", neonName)
+	}
 	models := []geminiModel{
 		{ModelInfo: ModelInfo{ID: "gemini-flash"}, ModelID: "flash-id"},
 		{ModelInfo: ModelInfo{ID: neonName}, ModelID: "797f3d0293f288ad", Aliases: neonAliases},
 	}
-	for _, req := range []string{"neon", "gemini-neon", "gemini-4-neon", "neon[1m]", "gemini-4-neon[1m]", "Deeper analysis"} {
+	for _, req := range []string{"neon", "gemini-neon", "gemini-4-neon", "neon[1m]", "gemini-4-neon[1m]", "Deeper analysis", "gemini-deeper-analysis"} {
 		m, err := resolveGeminiModel(req, models)
 		if err != nil || m.ModelID != "797f3d0293f288ad" {
 			t.Fatalf("resolve %q: got %+v err %v, want Neon entry", req, m, err)
 		}
 	}
+}
+
+func TestGeminiModelNamesCanonicalIDsFromCodename(t *testing.T) {
+	for _, tc := range []struct {
+		category, display, wantID string
+	}{
+		{"Neon", "Deeper analysis", "gemini-4-neon"},
+		{"Helium", "Everyday help", "gemini-4-helium"},
+		{"Carbon", "Code & complex work", "gemini-4-carbon"},
+		{"Auto", "Auto", "gemini-auto"},
+	} {
+		name, aliases := geminiModelNames("797f3d0293f288ad", tc.category, tc.display)
+		if name != tc.wantID {
+			t.Fatalf("category=%s display=%s: ID = %q, want %q", tc.category, tc.display, name, tc.wantID)
+		}
+		if !hasString(aliases, strings.ToLower(tc.display)) {
+			t.Fatalf("display label %q missing from aliases: %v", tc.display, aliases)
+		}
+	}
+}
+
+func hasString(list []string, want string) bool {
+	for _, s := range list {
+		if strings.EqualFold(s, want) {
+			return true
+		}
+	}
+	return false
 }
 
 func TestParseGeminiModelsReadsAccountCapacity(t *testing.T) {

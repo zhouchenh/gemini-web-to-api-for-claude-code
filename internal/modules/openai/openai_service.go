@@ -129,6 +129,9 @@ func (s *OpenAIService) CreateChatCompletion(ctx context.Context, req dto.ChatCo
 	}
 
 	opts := []providers.GenerateOption{providers.WithThinkingLevel(geminiThinkingLevel(req.ReasoningEffort))}
+	if req.Continuation != nil && req.Continuation.ConversationID != "" {
+		opts = append(opts, providers.WithSessionContinuation(req.Continuation, req.TurnIndex))
+	}
 	if req.Model != "" {
 		opts = append(opts, providers.WithModel(req.Model))
 	}
@@ -205,6 +208,16 @@ func (s *OpenAIService) CreateChatCompletion(ctx context.Context, req dto.ChatCo
 	message.Canvases = providers.CanvasFiles(response.Canvases)
 
 	// Logic: Construct Response
+	var sessionMeta *providers.SessionMetadata
+	if response.Metadata != nil {
+		strVal := func(k string) string { s, _ := response.Metadata[k].(string); return s }
+		sessionMeta = &providers.SessionMetadata{
+			ConversationID: strVal("cid"),
+			ResponseID:     strVal("rid"),
+			ChoiceID:       strVal("rcid"),
+			Extra:          map[string]any{"tok26": strVal("tok26")},
+		}
+	}
 	tokens := response.CountTokens(prompt)
 	return &dto.ChatCompletionResponse{
 		ID:             fmt.Sprintf("chatcmpl-%d", time.Now().Unix()),
@@ -224,6 +237,7 @@ func (s *OpenAIService) CreateChatCompletion(ctx context.Context, req dto.ChatCo
 			CompletionTokens: tokens.CompletionTokens,
 			TotalTokens:      tokens.TotalTokens,
 		},
+		SessionMeta: sessionMeta,
 	}, nil
 }
 

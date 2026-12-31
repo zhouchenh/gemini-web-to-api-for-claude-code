@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	models "gemini-web-to-api/internal/commons/models"
+	"gemini-web-to-api/internal/modules/providers"
 )
 
 // ChatCompletionMessageContentPart represents OpenAI multimodal content parts.
@@ -216,6 +217,9 @@ type ChatCompletionRequest struct {
 	MaxTokens       int                     `json:"max_tokens,omitempty"`
 	ReasoningEffort string                  `json:"reasoning_effort,omitempty"`
 	ResponseFormat  *ResponseFormat         `json:"response_format,omitempty"`
+	// Internal continuation fields set by the Anthropic bridge (never from HTTP JSON).
+	Continuation *providers.SessionMetadata `json:"-"`
+	TurnIndex    int                        `json:"-"`
 }
 
 // JSONResponseRequested reports whether the client asked for a JSON reply and
@@ -331,6 +335,8 @@ type ChatCompletionResponse struct {
 	RequestedModel string       `json:"requested_model,omitempty"`
 	Choices        []Choice     `json:"choices"`
 	Usage          models.Usage `json:"usage"`
+	// SessionMeta carries upstream conversation IDs for multi-turn continuation.
+	SessionMeta *providers.SessionMetadata `json:"-"`
 }
 
 // Choice represents a response choice

@@ -788,6 +788,7 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 				wcInner[2] = metadata
 			}
 			applyWebChannelTextSlots(wcInner, selectedModel, thinkingLevel)
+			applyConversationContinuation(wcInner, config.Continuation, config.TurnIndex)
 			var lineLogger func(string)
 			if os.Getenv("GEMINI_DEBUG_STREAM") == "1" {
 				lineLogger = func(line string) {
@@ -829,6 +830,20 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 			}
 			respBody = string(body)
 		} else {
+			if config.Continuation != nil && config.Continuation.ConversationID != "" && config.Canvas == false && config.Video == nil && config.Music == nil {
+				// Apply continuation on the inner array for legacy StreamGenerate too.
+				legacyInner := buildGenerateInner(prompt, uploadedFiles, selectedModel.ModelNumber, language, strings.ToUpper(uuid.NewString()), c.defaultTemporary)
+				applyConversationContinuation(legacyInner, config.Continuation, config.TurnIndex)
+				legacyInner[80] = thinkingLevel
+				applyLegacyNoHangSlot(legacyInner, selectedModel, thinkingLevel)
+				if innerJSON, err := json.Marshal(legacyInner); err == nil {
+					outerJSON, _ := json.Marshal([]interface{}{nil, string(innerJSON)})
+					fv := url.Values{}
+					fv.Set("at", at)
+					fv.Set("f.req", string(outerJSON))
+					formBody = fv.Encode()
+				}
+			}
 			httpReq, err := http.NewRequestWithContext(ctx, "POST", generateURL, strings.NewReader(formBody))
 			if err != nil {
 				lastErr = fmt.Errorf("failed to build generate request: %w", err)
@@ -1293,29 +1308,38 @@ func (c *Client) ListModels() []ModelInfo {
 		return []ModelInfo{}
 	}
 
-	models := make([]ModelInfo, 0, len(c.cachedModels)+1)
+	models := make([]ModelInfo, 0, len(c.cachedModels))
 	for _, model := range c.cachedModels {
 		models = append(models, model.ModelInfo)
-		if hasAlias(model.Aliases, "gemini-4-neon") {
-			models = append(models, ModelInfo{
-				ID:          "gemini-4-neon",
-				DisplayName: "Gemini 4 Neon",
-				Created:     model.Created,
-				OwnedBy:     model.OwnedBy,
-				Provider:    model.Provider,
-			})
-		}
 	}
 	return models
 }
 
-func hasAlias(aliases []string, wanted string) bool {
-	for _, a := range aliases {
-		if strings.EqualFold(a, wanted) {
-			return true
+// applyConversationContinuation fills inner[2] ([cid, rid, rcid, ..., tok26])
+// and inner[17] (turn index) so Gemini Web continues an existing chat instead
+// of starting a new one.
+func applyConversationContinuation(inner []interface{}, meta *SessionMetadata, turn int) {
+	if meta == nil || meta.ConversationID == "" || len(inner) < 18 {
+		return
+	}
+	var tok26 string
+	if meta.Extra != nil {
+		if s, ok := meta.Extra["tok26"].(string); ok {
+			tok26 = s
 		}
 	}
-	return false
+	inner[2] = []interface{}{meta.ConversationID, meta.ResponseID, meta.ChoiceID, nil, nil, nil, nil, nil, nil, tok26}
+	inner[17] = []interface{}{[]interface{}{turn}}
+}
+
+func applyLegacyNoHangSlot(inner []interface{}, model geminiModel, thinkingLevel int) {
+	if len(inner) < 50 {
+		return
+	}
+	mode := model.ModelNumber
+	if mode == 3 || (mode == 8) || ((mode == 1 || mode == 6) && model.Capacity > 1 && thinkingLevel == 1) {
+		inner[49] = 40
+	}
 }
 
 func (c *Client) ListModelsIDs() []string {
@@ -1345,6 +1369,7 @@ func (c *Client) parseResponse(text string) (*Response, error) {
 	var labels reasoningLabels
 	var rejected *RequestRejectedError
 
+	var tok26 string
 	lines := strings.Split(text, "\n")
 	for _, line := range lines {
 		line = strings.TrimSpace(line)
@@ -1386,6 +1411,11 @@ func (c *Client) parseResponse(text string) (*Response, error) {
 					continue
 				}
 				collectImages(payload, imagesByURL)
+				if len(payload) > 26 {
+					if s, ok := payload[26].(string); ok && s != "" {
+						tok26 = s
+					}
+				}
 				// Thinking models stream their thought summary as a status
 				// label on small wrb.fr frames before the answer arrives.
 				if label := extractReasoningLabel(payload); label != "" {
@@ -1480,9 +1510,10 @@ func (c *Client) parseResponse(text string) (*Response, error) {
 
 									finalResText = resText
 									finalMetadata = map[string]any{
-										"cid":  cid,
-										"rid":  rid,
-										"rcid": rcid,
+										"cid":   cid,
+										"rid":   rid,
+										"rcid":  rcid,
+										"tok26": tok26,
 									}
 									found = true
 								}

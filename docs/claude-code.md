@@ -54,3 +54,17 @@ Context and compaction math in Claude Code 2.1.x:
 - `gemini-4-neon[1m]` matches `/\[1m\]/i`, so model context window = `1,000,000` tokens (Neon's native context is 1M tokens; do not set `CLAUDE_CODE_DISABLE_1M_CONTEXT`).
 - `CLAUDE_CODE_MAX_OUTPUT_TOKENS: "64000"` matches Neon's 64K output class. Auto-compact reserves `min(maxOutputTokens, 20000) = 20000` tokens.
 - `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (and settings `autoCompactWindow`) = `900000` (allowed range 100,000–1,000,000). Auto-compact triggers at roughly `900000 - 20000 - 13000 ≈ 867,000` tokens, leaving headroom below 1M for the compaction summary. Hard blocking limit is about `1,000,000 - 20,000 - 3,000 = 977,000` tokens.
+
+
+## Canonical model IDs and multi-turn continuation (v2)
+
+- Canonical model IDs in `/v1/models` and responses are now family IDs: `gemini-4-neon` (UI label "Deeper analysis"), `gemini-4-helium` ("Everyday help"), `gemini-4-carbon` ("Code & complex work"), and `gemini-auto`. UI label IDs (`gemini-deeper-analysis`, `gemini-everyday-help`, `gemini-code-complex-work`), short names (`neon`), and internal hex model IDs remain accepted as aliases. Append `[1m]` to any of them (e.g. `gemini-4-neon[1m]`) for Claude Code's 1M context window.
+- **Multi-turn continuation:** Claude `/v1/messages` keeps an in-memory session map keyed by Anthropic `metadata.user_id` (falling back to first user message) + model. Follow-up requests that extend the same user-message history continue the existing Gemini chat via `inner[2] = [cid, rid, rcid, ..., tok26]` and `inner[17] = [[turn]]`, sending only the delta messages (without repeating the system prompt) instead of pasting the whole transcript into a brand-new chat. History resets such as `/compact` or `/clear` (mismatched user-message prefix) automatically start a fresh Gemini chat; failed continuations also fall back to one fresh-chat attempt.
+
+## Side-by-side v2 test instance on port 4982
+
+The original server on port 4981 (binary `bin/gemini-web-to-api`, LaunchAgent `com.zhouchenh.gemini-web-to-api`) is left untouched. The updated build runs separately as:
+
+- Binary: `bin/gemini-web-to-api-v2`
+- LaunchAgent: `com.zhouchenh.gemini-web-to-api-4982` (`WorkingDirectory` = `.runtime-4982`, own `.env` and `.cookies`, `PORT=4982`, same `API_KEY` as `.env`, `GEMINI_MAX_CONCURRENT=2`, 300–900 ms pacing)
+- Claude Code settings for it: `claude-code-4982.settings.json` (base URL `http://127.0.0.1:4982` or `http://192.168.65.66:4982`)

@@ -50,7 +50,7 @@ func TestClaudeOpenAIBridgeConvertsToolChoiceAndThinking(t *testing.T) {
 			InputSchema: json.RawMessage(`{"type":"object","properties":{"file_path":{"type":"string"}},"required":["file_path"]}`),
 		}},
 		ToolChoice: &dto.ToolChoice{Type: "tool", Name: "Read"},
-		Thinking:   &dto.ThinkingConfig{Type: "enabled", BudgetTokens: 32000},
+		Thinking:   &dto.ThinkingConfig{Type: "enabled", BudgetTokens: 32768},
 	}
 
 	converted := bridge.toOpenAIRequest(req)
