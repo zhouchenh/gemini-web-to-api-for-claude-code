@@ -3,8 +3,11 @@ package providers
 import (
 	"context"
 	"encoding/base64"
+	"os"
 	"strings"
 	"testing"
+
+	"go.uber.org/zap"
 )
 
 func TestWCClassifyWrapsContentIntoWrbFrLine(t *testing.T) {
@@ -65,9 +68,17 @@ func TestStatus7MapsToForbiddenAndSessionRecoveryReusesFreshHeader(t *testing.T)
 
 	ctx := context.Background()
 	c := &Client{
+		log:              zap.NewNop(),
+		chromeDebugURL:   "http://127.0.0.1:1",
 		cookieHeader:     "__Secure-1PSID=p1; __Secure-1PSIDTS=stale; SAPISID=s1",
-		cookies:          &CookieStore{},
+		cookies:          &CookieStore{Secure1PSID: "p1", Secure1PSIDTS: "stale"},
 		sessionValidator: func(context.Context, string) error { return nil },
+	}
+	c.rotateFn = func() error {
+		c.cookies.mu.Lock()
+		c.cookies.Secure1PSIDTS = "fresh"
+		c.cookies.mu.Unlock()
+		return nil
 	}
 	c.refreshSessionTokenFn = func(context.Context) error {
 		c.mu.Lock()
@@ -91,3 +102,5 @@ func TestStatus7MapsToForbiddenAndSessionRecoveryReusesFreshHeader(t *testing.T)
 		t.Fatalf("expected cached fresh header reuse, got %q err=%v", again, err)
 	}
 }
+
+func liveWCTestsEnabled() bool { return os.Getenv("GEMINI_LIVE_WC_RECOVERY") == "1" }

@@ -71,6 +71,11 @@ type Client struct {
 	// Google session check.
 	sessionValidator func(ctx context.Context, cookieHeader string) error
 
+	// chromeDebugURL overrides local Chrome CDP endpoint used for cookie recovery.
+	chromeDebugURL string
+	// wcRecoverMu serializes WebChannel cookie recovery without sessionMu.
+	wcRecoverMu sync.Mutex
+
 	// sessionMu serializes the operations that replace the Gemini session
 	// (Init, the refresh loop and UpdateCookies), so none of them overwrites
 	// half of another's cookies or session state.
@@ -807,7 +812,11 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 				lineCB = nil
 			}
 			callWC := func(hdr string) (int, []byte, error) {
-				status, body, setCookies, wcErr := doWebChannelRequest(ctx, webChannelGenerateRequest{
+				// Do NOT merge arbitrary clients6 Set-Cookie headers into the Gemini
+				// cookie header here: over hours that drifted the cookie set and led
+				// to processSession PERMISSION_DENIED. Cookies are only replaced
+				// deliberately by session refresh or recovery.
+				status, body, _, wcErr := doWebChannelRequest(ctx, webChannelGenerateRequest{
 					Inner:    wcInner,
 					Prompt:   prompt,
 					HexID:    selectedModel.ModelID,
@@ -819,9 +828,6 @@ func (c *Client) generateContent(ctx context.Context, prompt string, metadata []
 					Language: language,
 					OnLine:   lineCB,
 				})
-				if len(setCookies) > 0 {
-					c.adoptResponseCookies(hdr, setCookies)
-				}
 				return status, body, wcErr
 			}
 

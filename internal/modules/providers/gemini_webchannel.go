@@ -17,6 +17,7 @@ import (
 	"math/rand"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -25,6 +26,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"go.uber.org/zap"
 )
 
 const (
@@ -408,24 +410,59 @@ func wcParseStatus(p json.RawMessage) *wcStatusError {
 	return &wcStatusError{Code: 2, Msg: wcTruncate(string(p), 200)}
 }
 
-// recoverWebChannelSession refreshes session cookies (especially __Secure-1PSIDTS)
-// after Gemini's processSession returns PERMISSION_DENIED (code 7). Concurrent
-// callers serialize on sessionMu and reuse a cookie header another goroutine
-// already refreshed.
+// recoverWebChannelSession replaces the session cookie header after processSession
+// returns PERMISSION_DENIED (code 7). It prefers fresh cookies directly from the
+// local Chrome browser cookie jar via CDP (Chrome maintains a valid cookie set),
+// and falls back to session token refresh when CDP is unavailable. Concurrent
+// callers serialize on wcRecoverMu so parallel agents trigger only one recovery.
 func (c *Client) recoverWebChannelSession(ctx context.Context, failedCookieHdr string) (string, error) {
-	c.sessionMu.Lock()
-	defer c.sessionMu.Unlock()
+	c.wcRecoverMu.Lock()
+	defer c.wcRecoverMu.Unlock()
 
 	c.mu.RLock()
 	cur := c.cookieHeader
 	c.mu.RUnlock()
 	if cur != "" && cur != failedCookieHdr &&
-		cookieHeaderValue(cur, "__Secure-1PSID") == cookieHeaderValue(failedCookieHdr, "__Secure-1PSID") {
+		cookieHeaderValue(cur, "SAPISID") == cookieHeaderValue(failedCookieHdr, "SAPISID") {
 		invalidateWebChannelConfig()
 		return cur, nil
 	}
 
 	invalidateWebChannelConfig()
+	cdpURL := c.chromeDebugURL
+	if cdpURL == "" {
+		cdpURL = os.Getenv("CHROME_DEBUG_URL")
+	}
+	if cdpURL == "" {
+		cdpURL = "http://127.0.0.1:9222"
+	}
+	browserHdr, cdpErr := fetchChromeCookiesViaCDP(ctx, cdpURL)
+	if cdpErr != nil {
+		ensureDebugChrome(ctx, cdpURL)
+		browserHdr, cdpErr = fetchChromeCookiesViaCDP(ctx, cdpURL)
+	}
+	if cdpErr == nil && cookieHeaderValue(browserHdr, "__Secure-1PSID") != "" && cookieHeaderValue(browserHdr, "__Secure-1PSIDTS") != "" {
+		// Validate and swap through UpdateCookies when possible; even if it
+		// returns a Noop (same 1PSIDTS) or rejects, force-install the clean
+		// browser cookie header so drifted extra/missing cookies are replaced.
+		_, updErr := c.UpdateCookies(ctx, browserHdr, nil)
+		if updErr != nil {
+			c.log.Warn("UpdateCookies with browser cookies returned error; applying header directly", zap.Error(updErr))
+		}
+		c.mu.Lock()
+		c.cookieHeader = browserHdr
+		c.configuredCookieHeader = browserHdr
+		c.healthy = true
+		c.mu.Unlock()
+		c.cookies.mu.Lock()
+		c.cookies.Secure1PSID = cookieHeaderValue(browserHdr, "__Secure-1PSID")
+		c.cookies.Secure1PSIDTS = cookieHeaderValue(browserHdr, "__Secure-1PSIDTS")
+		c.cookies.mu.Unlock()
+		invalidateWebChannelConfig()
+		return browserHdr, nil
+	}
+
+	c.log.Warn("Chrome CDP cookie fetch unavailable during recovery; falling back to token refresh", zap.Error(cdpErr))
 	refreshCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	if err := c.refreshSessionTokenCompat(refreshCtx); err != nil {
