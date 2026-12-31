@@ -69,9 +69,7 @@ func (h *ClaudeController) HandleModelByID(c fiber.Ctx) error {
 	modelID := c.Params("model_id")
 	model, err := h.service.ResolveModel(modelID)
 	if err != nil {
-		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{
-			"type": "error", "error": fiber.Map{"type": "not_found_error", "message": err.Error()},
-		})
+		return h.failJSON(c, fiber.StatusNotFound, "not_found_error", modelID, err)
 	}
 	return c.JSON(fiber.Map{
 		"id":           model.ID,
@@ -97,10 +95,7 @@ func (h *ClaudeController) HandleModelByID(c fiber.Ctx) error {
 func (h *ClaudeController) HandleMessages(c fiber.Ctx) error {
 	var req dto.MessageRequest
 	if err := c.Bind().Body(&req); err != nil {
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-			"type":  "error",
-			"error": fiber.Map{"type": "invalid_request_error", "message": "Invalid JSON body"},
-		})
+		return h.failJSON(c, fiber.StatusBadRequest, "invalid_request_error", "", err)
 	}
 	if req.Metadata == nil {
 		req.Metadata = map[string]interface{}{}
@@ -118,9 +113,7 @@ func (h *ClaudeController) HandleMessages(c fiber.Ctx) error {
 		}
 	}
 	if err := h.service.ValidateMessage(req); err != nil {
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-			"type": "error", "error": fiber.Map{"type": "invalid_request_error", "message": err.Error()},
-		})
+		return h.failJSON(c, fiber.StatusBadRequest, "invalid_request_error", req.Model, err)
 	}
 
 	if req.Stream {
@@ -137,12 +130,17 @@ func (h *ClaudeController) HandleMessages(c fiber.Ctx) error {
 				return common.SendSSEChunk(w, h.log, ev.Type, ev) == nil
 			})
 			if err != nil {
-				h.log.Error("GenerateMessageStream failed", zap.Error(err), zap.String("model", req.Model))
+				errType := "api_error"
+				var permErr *providers.UpstreamPermissionError
+				if errors.As(err, &permErr) {
+					errType = "permission_error"
+				}
+				id := recordInternalError(h, fiber.StatusInternalServerError, errType, req.Model, err)
 				errEv := dto.StreamEvent{
 					Type: "error",
 					Error: &dto.Error{
 						Type:    "api_error",
-						Message: err.Error(),
+						Message: "Request failed. Reference error ID: " + id,
 					},
 				}
 				_ = common.SendSSEChunk(w, h.log, "error", errEv)
@@ -158,29 +156,19 @@ func (h *ClaudeController) HandleMessages(c fiber.Ctx) error {
 
 	response, err := h.service.GenerateMessage(ctx, req)
 	if err != nil {
-		h.log.Error("GenerateMessage failed", zap.Error(err), zap.String("model", req.Model))
 		var modelErr *providers.ModelSelectionError
 		if errors.As(err, &modelErr) {
 			status := fiber.StatusBadRequest
 			if modelErr.Unavailable {
 				status = fiber.StatusServiceUnavailable
 			}
-			return c.Status(status).JSON(fiber.Map{
-				"type":  "error",
-				"error": fiber.Map{"type": "invalid_request_error", "message": modelErr.Error()},
-			})
+			return h.failJSON(c, status, "invalid_request_error", req.Model, err)
 		}
 		var permErr *providers.UpstreamPermissionError
 		if errors.As(err, &permErr) {
-			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
-				"type":  "error",
-				"error": fiber.Map{"type": "permission_error", "message": permErr.Error()},
-			})
+			return h.failJSON(c, fiber.StatusForbidden, "permission_error", req.Model, err)
 		}
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-			"type":  "error",
-			"error": fiber.Map{"type": "api_error", "message": err.Error()},
-		})
+		return h.failJSON(c, fiber.StatusInternalServerError, "api_error", req.Model, err)
 	}
 
 	return c.JSON(response)
@@ -198,10 +186,7 @@ func (h *ClaudeController) HandleMessages(c fiber.Ctx) error {
 func (h *ClaudeController) HandleCountTokens(c fiber.Ctx) error {
 	var req dto.MessageRequest
 	if err := c.Bind().Body(&req); err != nil {
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-			"type":  "error",
-			"error": fiber.Map{"type": "invalid_request_error", "message": "Invalid JSON body"},
-		})
+		return h.failJSON(c, fiber.StatusBadRequest, "invalid_request_error", req.Model, err)
 	}
 
 	return c.JSON(fiber.Map{
@@ -219,6 +204,8 @@ func (c *ClaudeController) Register(group fiber.Router) {
 	group.Get("/models", c.HandleModels)
 	group.Get("/models/:model_id", c.HandleModelByID)
 	group.Get("/chats", c.HandleListChats)
+	group.Get("/errors", c.HandleListErrors)
+	group.Get("/errors/:error_id", c.HandleGetError)
 	group.Post("/messages", c.HandleMessages)
 	group.Post("/messages/count_tokens", c.HandleCountTokens)
 }

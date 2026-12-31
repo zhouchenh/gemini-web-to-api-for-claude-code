@@ -4,6 +4,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"gemini-web-to-api/internal/commons/configs"
@@ -22,6 +23,7 @@ func TestAPIKeyAuthProtectsProtocolRoutes(t *testing.T) {
 	app.Post("/v1/messages", okHandler)
 	app.Post("/openai/v1/chat/completions", okHandler)
 	app.Get("/v1/chats", okHandler)
+	app.Get("/v1/errors/:error_id", okHandler)
 
 	cases := []struct {
 		name   string
@@ -38,11 +40,13 @@ func TestAPIKeyAuthProtectsProtocolRoutes(t *testing.T) {
 		{"health public", "/health", nil, http.StatusOK},
 		{"chats protected without key", "/v1/chats", nil, http.StatusUnauthorized},
 		{"chats with bearer key", "/v1/chats", map[string]string{"Authorization": "Bearer test-secret-key"}, http.StatusOK},
+		{"error record without key denied", "/v1/errors/err_abc", nil, http.StatusUnauthorized},
+		{"error record with bearer key", "/v1/errors/err_abc", map[string]string{"Authorization": "Bearer test-secret-key"}, http.StatusOK},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, tc.path, nil)
-			if tc.path == "/health" || tc.path == "/v1/chats" {
+			if tc.path == "/health" || tc.path == "/v1/chats" || strings.HasPrefix(tc.path, "/v1/errors") {
 				req.Method = http.MethodGet
 			}
 			for k, v := range tc.header {
