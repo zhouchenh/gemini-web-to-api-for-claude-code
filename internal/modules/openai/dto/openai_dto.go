@@ -218,9 +218,10 @@ type ChatCompletionRequest struct {
 	ReasoningEffort string                  `json:"reasoning_effort,omitempty"`
 	ResponseFormat  *ResponseFormat         `json:"response_format,omitempty"`
 	// Internal continuation fields set by the Anthropic bridge (never from HTTP JSON).
-	Continuation *providers.SessionMetadata  `json:"-"`
-	TurnIndex    int                         `json:"-"`
-	OnTextDelta  func(text, thinking string) `json:"-"`
+	Continuation     *providers.SessionMetadata  `json:"-"`
+	TurnIndex        int                         `json:"-"`
+	OnTextDelta      func(text, thinking string) `json:"-"`
+	OnRawBridgeDelta func(delta string)          `json:"-"`
 }
 
 // JSONResponseRequested reports whether the client asked for a JSON reply and

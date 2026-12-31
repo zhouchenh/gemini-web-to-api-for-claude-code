@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -38,14 +39,22 @@ type OpenAIService struct {
 	client *providers.Client
 	log    *zap.Logger
 	// generate sends a prompt to Gemini; tests replace it.
-	generate func(ctx context.Context, prompt string, options ...providers.GenerateOption) (*providers.Response, error)
+	generate          func(ctx context.Context, prompt string, options ...providers.GenerateOption) (*providers.Response, error)
+	toolBridgeRetries int
 }
 
 func NewOpenAIService(client *providers.Client, log *zap.Logger) *OpenAIService {
+	attempts := maxToolBridgeAttempts
+	if raw := strings.TrimSpace(os.Getenv("GEMINI_TOOL_BRIDGE_MAX_ATTEMPTS")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 1 {
+			attempts = n
+		}
+	}
 	return &OpenAIService{
-		client:   client,
-		log:      log,
-		generate: client.GenerateContent,
+		client:            client,
+		log:               log,
+		generate:          client.GenerateContent,
+		toolBridgeRetries: attempts,
 	}
 }
 
@@ -126,14 +135,18 @@ func (s *OpenAIService) CreateChatCompletion(ctx context.Context, req dto.ChatCo
 	}
 
 	if req.HasToolsEnabled() {
-		prompt = s.buildToolBridgePrompt(req, prompt)
+		if req.Continuation != nil {
+			prompt = s.buildCompactContinuationBridgePrompt(req, prompt)
+		} else {
+			prompt = s.buildToolBridgePrompt(req, prompt)
+		}
 	}
 
 	opts := []providers.GenerateOption{providers.WithThinkingLevel(geminiThinkingLevel(req.ReasoningEffort))}
 	if req.Continuation != nil && req.Continuation.ConversationID != "" {
 		opts = append(opts, providers.WithSessionContinuation(req.Continuation, req.TurnIndex))
 	}
-	if req.OnTextDelta != nil {
+	if req.OnTextDelta != nil || req.OnRawBridgeDelta != nil {
 		var mu sync.Mutex
 		var acc strings.Builder
 		var sentText, sentThink string
@@ -152,12 +165,15 @@ func (s *OpenAIService) CreateChatCompletion(ctx context.Context, req dto.ChatCo
 				sentThink = fullThink
 			}
 			mu.Unlock()
-			// Tool-bridge replies are a JSON envelope until parsed; never leak
-			// partial JSON as assistant text. Stream thinking summaries live.
+			// Tool-bridge replies are a JSON envelope until parsed; pass raw reply
+			// chunks to the dedicated raw callback and never leak JSON via OnTextDelta.
 			if req.HasToolsEnabled() {
+				if dText != "" && req.OnRawBridgeDelta != nil {
+					req.OnRawBridgeDelta(dText)
+				}
 				dText = ""
 			}
-			if dText != "" || dThink != "" {
+			if (dText != "" || dThink != "") && req.OnTextDelta != nil {
 				req.OnTextDelta(dText, dThink)
 			}
 		}))
@@ -689,9 +705,13 @@ func (c toolBridgeCall) rawArguments() json.RawMessage {
 // fabricates a call: when every attempt fails it returns ErrInvalidToolCall.
 func (s *OpenAIService) generateToolBridge(ctx context.Context, req dto.ChatCompletionRequest, prompt string, opts []providers.GenerateOption) (*providers.Response, []dto.ChatCompletionToolCall, string, error) {
 	mustCall := req.ToolChoiceMode() == "required" || req.ToolChoiceMode() == "function"
+	attempts := s.toolBridgeRetries
+	if attempts < 1 {
+		attempts = maxToolBridgeAttempts
+	}
 	attemptPrompt := prompt
 	var lastErr error
-	for attempt := 1; attempt <= maxToolBridgeAttempts; attempt++ {
+	for attempt := 1; attempt <= attempts; attempt++ {
 		response, err := s.generate(ctx, attemptPrompt, opts...)
 		if err != nil {
 			return nil, nil, "", err
@@ -707,13 +727,85 @@ func (s *OpenAIService) generateToolBridge(ctx context.Context, req dto.ChatComp
 
 		lastErr = err
 		s.log.Warn("Gemini returned an unusable tool call",
-			zap.Int("attempt", attempt), zap.Int("max_attempts", maxToolBridgeAttempts),
+			zap.Int("attempt", attempt), zap.Int("max_attempts", attempts),
 			zap.String("model", req.Model), zap.Error(err))
 		s.log.Debug("Unusable tool bridge reply", zap.String("text", response.Text))
 		attemptPrompt = prompt + "\n\nYour previous reply could not be used: " + err.Error() +
 			". Reply again with one JSON object inside a single ```json code fence, exactly matching the output schema above, and set every required argument."
 	}
-	return nil, nil, "", fmt.Errorf("%w after %d attempts: %v", ErrInvalidToolCall, maxToolBridgeAttempts, lastErr)
+	return nil, nil, "", fmt.Errorf("%w after %d attempts: %v", ErrInvalidToolCall, attempts, lastErr)
+}
+
+// buildCompactContinuationBridgePrompt uses a compact instruction header and
+// minified schemas on turns of an existing Gemini chat, where the full bridge
+// instructions were already seen on turn 1. Keeps third-person framing and the
+// exact fenced JSON output contract.
+func (s *OpenAIService) buildCompactContinuationBridgePrompt(req dto.ChatCompletionRequest, basePrompt string) string {
+	var b strings.Builder
+	b.WriteString("Write the software agent's next message as ONE JSON object inside one ```json code fence, no text outside it.\n")
+	b.WriteString("The program, not you, executes the functions. Shapes:\n")
+	b.WriteString("{\"tool_calls\":[{\"name\":\"<function_name>\",\"arguments\":{}}]} or {\"content\":\"<reply text>\"}\n")
+	b.WriteString("Rules: use only listed function names; set all required parameters; escape quotes and newlines as \\\" and \\n; use earlier [Tool Result for ID ...] results instead of repeating calls.\n")
+	if mode := req.ToolChoiceMode(); mode == "required" {
+		b.WriteString("Return at least one tool call.\n")
+	} else if mode == "function" {
+		b.WriteString("Return exactly one tool call with name: " + req.ForcedToolName() + "\n")
+	}
+	b.WriteString("Functions:\n")
+	for _, t := range req.Tools {
+		if !strings.EqualFold(t.Type, "function") || strings.TrimSpace(t.Function.Name) == "" {
+			continue
+		}
+		b.WriteString("- name: ")
+		b.WriteString(strings.TrimSpace(t.Function.Name))
+		if strings.TrimSpace(t.Function.Description) != "" {
+			b.WriteString(" | description: ")
+			b.WriteString(strings.TrimSpace(t.Function.Description))
+		}
+		if len(t.Function.Parameters) > 0 {
+			b.WriteString(" | parameters: ")
+			b.Write(compactSchemaJSON(t.Function.Parameters))
+		}
+		b.WriteString("\n")
+	}
+	b.WriteString("\nNew messages:\n")
+	b.WriteString(basePrompt)
+	b.WriteString("\n\nWrite the agent's next message now inside a single ```json code fence.")
+	return b.String()
+}
+
+func compactSchemaJSON(raw json.RawMessage) json.RawMessage {
+	var v any
+	if json.Unmarshal(raw, &v) != nil {
+		return raw
+	}
+	var clean func(any) any
+	clean = func(x any) any {
+		switch t := x.(type) {
+		case map[string]any:
+			for _, k := range []string{"$schema", "additionalProperties", "title"} {
+				delete(t, k)
+			}
+			out := make(map[string]any, len(t))
+			for k, val := range t {
+				out[k] = clean(val)
+			}
+			return out
+		case []any:
+			out := make([]any, len(t))
+			for i, el := range t {
+				out[i] = clean(el)
+			}
+			return out
+		default:
+			return x
+		}
+	}
+	out, err := json.Marshal(clean(v))
+	if err != nil {
+		return raw
+	}
+	return out
 }
 
 // buildToolBridgePrompt asks Gemini for the next step of the client's agent as

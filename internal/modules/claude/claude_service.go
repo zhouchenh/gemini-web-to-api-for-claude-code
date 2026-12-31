@@ -424,6 +424,7 @@ func (s *ClaudeService) GenerateMessageStream(ctx context.Context, req dto.Messa
 		}
 	}
 
+	extractor := &bridgeStreamExtractor{}
 	call := func(m dto.MessageRequest, meta *providers.SessionMetadata, turn int) (*dto.MessageResponse, error) {
 		openReq := s.toOpenAIRequest(m)
 		if meta != nil && meta.ConversationID != "" {
@@ -431,6 +432,11 @@ func (s *ClaudeService) GenerateMessageStream(ctx context.Context, req dto.Messa
 			openReq.TurnIndex = turn
 		}
 		openReq.OnTextDelta = onDelta
+		openReq.OnRawBridgeDelta = func(d string) {
+			if clean := extractor.add(d); clean != "" {
+				onDelta(clean, "")
+			}
+		}
 		raw, err := s.openai.CreateChatCompletion(ctx, openReq)
 		if err != nil {
 			return nil, err
@@ -499,10 +505,8 @@ func (s *ClaudeService) GenerateMessageStream(ctx context.Context, req dto.Messa
 				emitFullBlock(c)
 			}
 		case "text":
-			rest := ""
-			if strings.HasPrefix(c.Text, streamedText.String()) {
-				rest = strings.TrimPrefix(c.Text, streamedText.String())
-			}
+			lcp := commonPrefixLen(c.Text, streamedText.String())
+			rest := c.Text[lcp:]
 			if rest != "" {
 				emitFullBlock(dto.ConfigContent{Type: "text", Text: rest})
 			}

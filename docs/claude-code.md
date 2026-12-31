@@ -97,3 +97,11 @@ Verified on this account:
 ### v4 instance on port 4984
 
 Runs `bin/gemini-web-to-api-v4` via LaunchAgent `com.zhouchenh.gemini-web-to-api-4984` with isolated `.runtime-4984/` (`PORT=4984`, same `API_KEY`, fresh cookies, `GEMINI_AUTO_ROUTE_SIMPLE=true`, `GEMINI_MAX_CONCURRENT=6`, `GEMINI_MAX_RETRIES=2`). Settings: `claude-code-4984.settings.json`.
+
+
+## Neon speed optimizations on 4984 (latest)
+
+- Compact continuation tool-bridge header and minified schemas (drops `$schema`/`additionalProperties`/`title`) on follow-up turns of an existing Gemini chat; first-turn bridge prompt is unchanged.
+- Tool-bridge retry budget configurable via `GEMINI_TOOL_BRIDGE_MAX_ATTEMPTS` (set to `2` on 4984 instead of 3).
+- Live clean `"content"` text streaming during tool-enabled prose replies via an incremental JSON-string boundary extractor (streams exact decoded text while never leaking bridge JSON syntax or partial escapes; tool_calls envelopes still emit `tool_use` blocks only).
+- Verified: thinking wire value 1 is already Neon's fastest mode (wire 0 measured slower, ~10.8s vs ~9.0s committed); Neon's ~10–13s thinking prefill remains Google's floor on Neon.
